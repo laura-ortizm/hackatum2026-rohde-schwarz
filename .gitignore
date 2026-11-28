@@ -221,3 +221,30 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Dataset and symbolic links
+/vo_challenge/data/
+
+# Generated results
+/vo_challenge/output/
+
+# Video files
+*.mp4
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Credentials
+.env
+.env.*
+!.env.example
+
+# IDE
+.vscode/
