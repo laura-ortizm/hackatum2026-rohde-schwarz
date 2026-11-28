@@ -1,0 +1,76 @@
+"""Run the bundle adjustment on front-end tracks (tracks.npz from Esteban's VO) for many sequences.
+
+Usage:
+    python run_ba_tracks.py <tracks_root> <method> [--seqs seq01 ...] [BA options]
+tracks_root contains <seq>/tracks.npz. Writes out/<method>/<seq>.txt and out/<method>/<seq>_info.json.
+Then: python evaluate.py ../out/<method>
+"""
+import argparse
+import json
+import os
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+from scipy.spatial.transform import Rotation as Rot
+
+from bundle_adjust import run_ba
+from common import OUT_DIR, TRAIN_SEQS, load_timestamps, write_trajectory
+from imu_calib import estimate_td_from_traj, gyro_relative_rotations
+
+
+def run_one(seq, a):
+    d = dict(np.load(os.path.join(a.tracks_root, seq, "tracks.npz"), allow_pickle=False))
+    d = {k: d[k] for k in ("K", "baseline", "timestamps", "poses_init", "obs")}
+    ts = load_timestamps(seq)
+    valid = (d["poses_init"].shape == (len(ts), 4, 4) and d["timestamps"].shape == ts.shape
+             and np.all(np.isfinite(d["timestamps"])) and np.all(np.isfinite(d["poses_init"]))
+             and np.max(np.abs(d["timestamps"] - ts)) <= 1e-3 and np.all(np.diff(ts) > 0))
+    if not valid:
+        raise ValueError(f"{seq}: tracks.npz does not have exactly one pose per frame of timestamps.csv")
+    fr = d["obs"][:, 0]
+    if not (np.all(fr == np.round(fr)) and fr.min() >= 0 and fr.max() < len(ts)):
+        raise ValueError(f"{seq}: observation frame indices out of range")
+    gyro = None
+    info_extra = {}
+    if a.sigma_gyro_deg is not None:
+        q = Rot.from_matrix(d["poses_init"][:, :3, :3]).as_quat()
+        td, bias, _ = estimate_td_from_traj(seq, ts, q)
+        info_extra.update(td_ms=td, bias_deg_s=np.rad2deg(bias).round(4).tolist())
+        gyro, ok = gyro_relative_rotations(seq, ts, td, bias if a.use_bias else np.zeros(3))
+        Rv = Rot.from_quat(q)
+        gyro[~ok] = np.nan   # no IMU coverage: the BA drops these gyro residuals
+    T, info = run_ba(d, keyframe_every=a.keyframe_every, min_track=a.min_track, sigma_px=a.sigma_px,
+                     huber=a.huber, outlier_px=a.outlier_px, gyro_dR=gyro,
+                     sigma_gyro_deg=a.sigma_gyro_deg, sigma_acc=a.sigma_acc, max_iter=a.max_iter)
+    info.update(info_extra)
+    out = os.path.join(OUT_DIR, a.method)
+    write_trajectory(os.path.join(out, f"{seq}.txt"), ts, T[:, :3, 3], Rot.from_matrix(T[:, :3, :3]).as_quat())
+    with open(os.path.join(out, f"{seq}_info.json"), "w") as f:
+        json.dump(info, f, indent=1, default=float)
+    return seq, info
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("tracks_root")
+    ap.add_argument("method")
+    ap.add_argument("--seqs", nargs="*", default=TRAIN_SEQS)
+    ap.add_argument("--keyframe-every", type=int, default=1)
+    ap.add_argument("--min-track", type=int, default=2)
+    ap.add_argument("--sigma-px", type=float, default=0.5)
+    ap.add_argument("--huber", type=float, default=1.0)
+    ap.add_argument("--outlier-px", type=float, default=None)
+    ap.add_argument("--sigma-gyro-deg", type=float, default=None, help="per-frame gyro std; enables gyro terms")
+    ap.add_argument("--use-bias", action="store_true")
+    ap.add_argument("--sigma-acc", type=float, default=None, help="m/s^2; enables motion prior")
+    ap.add_argument("--max-iter", type=int, default=20)
+    ap.add_argument("--workers", type=int, default=5)
+    a = ap.parse_args()
+    os.makedirs(os.path.join(OUT_DIR, a.method), exist_ok=True)
+    with ProcessPoolExecutor(a.workers) as ex:
+        for seq, info in ex.map(run_one, a.seqs, [a] * len(a.seqs)):
+            print(seq, {k: info[k] for k in info if k in ("reproj_median_px", "seconds", "n_obs", "td_ms", "iters", "removed_obs")}, flush=True)
+
+
+if __name__ == "__main__":
+    main()
