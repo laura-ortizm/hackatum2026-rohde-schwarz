@@ -49,3 +49,28 @@ Mean error over seq01–10 (`python code/evaluate.py out/<method>`). Lower is be
 - **Start-up tilt jump**: in 8/10 sequences the reference orientation is tilted by 0.3–1.8° (about horizontal axes only) for the first 34–43 frames (~1.1–1.4 s), then jumps to the corrected tilt within 1–3 frames (ZED SDK gravity refinement). A simple accelerometer model does not predict its size, so we do not try to mimic it.
 - seq10 (fast motion) dominates the mean position error (~9–10 mm vs 1–2 mm for the others).
 - In the test set, **seq19 looks like seq10** (rotation p95 27°/s, median track length 4); the other test sequences are calm.
+
+## A1 – IMU preintegration (Carles) — `code/imu_preint.py`
+Validation on seq01–10: keep the reference poses fixed at keyframes every 3 frames (100 ms) and solve, by
+covariance-whitened least squares, the velocities, accelerometer bias and gravity vector that best explain the
+preintegrated IMU. The leftover position residual measures how precisely the IMU knows the motion over 100 ms.
+
+| seq | IMU r_p RMS (mm / 100 ms) | our camera (hybrid_v3) RMS (mm / 100 ms) |
+|---|---|---|
+| seq01 | 0.654 | 0.717 |
+| seq02 | 0.362 | 0.449 |
+| seq03 | 0.773 | 0.730 |
+| seq04 | 0.637 | 0.620 |
+| seq05 | 0.384 | 0.454 |
+| seq06 | 0.553 | 0.616 |
+| seq07 | 0.504 | 0.616 |
+| seq08 | 0.557 | 0.626 |
+| seq09 | 0.545 | 0.661 |
+| seq10 | 1.826 | 2.128 |
+| **all** | **0.788** (median 0.413) | **0.892** (median 0.463) |
+
+- The IMU is as precise as the camera over short spans (better in 8/10, including fast seq10), and independent of it → **A2 is worth doing**.
+- Accelerometer noise density estimated from the data: **σ_a = 0.038 m/s²/√Hz** (χ²/dof = 1, same value from any starting σ_a). Includes reference noise and hand vibration, so it is conservative. Gyro: σ = 0.01° per frame (from the BA sweep).
+- Lever arm (IMU 3.5 cm from the left camera): small but real gain (0.807 → 0.788 mm) → on.
+- Estimated |g| per sequence 9.65–10.02 m/s² (gravity and accelerometer bias are only weakly separable over 20 s) → in A2, estimate g as a free 3-vector or fix |g| and estimate the bias.
+- Bias Jacobians checked against finite differences (max error ~1e-8). Audited twice with Astra (Codex); remaining note: lever arm uses the raw gyro (effect ~6e-5 m/s², negligible).
