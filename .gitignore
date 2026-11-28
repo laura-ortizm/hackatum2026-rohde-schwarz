@@ -248,3 +248,10 @@ __pycache__/
 
 # IDE
 .vscode/
+# Shared tools (code/): dataset and generated files
+/data/
+/out/
+/export/
+/submissions/
+/preview/
+*.zip
