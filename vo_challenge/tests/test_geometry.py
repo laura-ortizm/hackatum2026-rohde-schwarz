@@ -7,7 +7,8 @@ from scipy.spatial.transform import Rotation
 from config import StereoVOConfig
 from data_loader import Calibration
 from evaluation import evaluate
-from vo_engine import MotionStep, StereoVO, invert_rigid
+from imu import GyroIntegrator
+from vo_engine import MotionStep, StereoVO, invert_rigid, refine_two_view_stereo
 
 
 class StereoGeometryTest(unittest.TestCase):
@@ -65,6 +66,103 @@ class StereoGeometryTest(unittest.TestCase):
         self.assertFalse(initial.trust_vo)
         self.assertFalse(step.trust_vo)
         np.testing.assert_array_equal(step.relative_transform, np.eye(4))
+
+    def test_fractional_disparity_is_recovered_to_subpixel_accuracy(self):
+        rng = np.random.default_rng(3)
+        noise = rng.normal(size=(480, 640)).astype(np.float32)
+        texture = cv2.GaussianBlur(noise, (0, 0), 1.5)
+        left = cv2.normalize(texture, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        disparity = 17.4
+        shift = np.float32([[1, 0, disparity], [0, 1, 0]])
+        right = cv2.warpAffine(left, shift, (640, 480), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        stereo = self.vo._stereo_features(left, right)
+        self.assertGreater(len(stereo.disparities), 100)
+        self.assertAlmostEqual(np.median(stereo.disparities), disparity, delta=0.03)
+
+    def test_rotation_homography_predicts_pixels_after_pure_rotation(self):
+        rotation = Rotation.from_euler("xyz", [1.5, -2.0, 3.0], degrees=True).as_matrix()
+        previous = self.points
+        current = previous @ rotation  # X_current = R^T X_previous with R = R_previous_from_current.
+        to_pixels = lambda points: (points @ self.K.T)[:, :2] / points[:, 2:]
+        predicted = self.vo._predict(to_pixels(previous), rotation)
+        np.testing.assert_allclose(predicted, to_pixels(current), atol=1e-3)
+
+    def test_failed_step_propagates_gyro_rotation(self):
+        blank = np.zeros((480, 640, 3), dtype=np.uint8)
+        gyro_rotation = Rotation.from_euler("y", 2.0, degrees=True).as_matrix()
+        self.vo.process(blank, blank)
+        step, _ = self.vo.process(blank, blank, imu_rotation=gyro_rotation)
+        self.assertFalse(step.trust_vo)
+        np.testing.assert_allclose(step.relative_transform[:3, :3], gyro_rotation)
+        np.testing.assert_allclose(step.relative_transform[:3, 3], 0)
+
+    def test_two_view_stereo_refinement_recovers_pose_and_depth(self):
+        fx, baseline = self.K[0, 0], 0.05
+        truth = np.eye(4)
+        truth[:3, :3] = Rotation.from_euler("xyz", [0.8, -1.2, 0.5], degrees=True).as_matrix()
+        truth[:3, 3] = [0.02, -0.01, 0.03]
+        current = self.points @ truth[:3, :3].T + truth[:3, 3]
+        rays = self.points / self.points[:, 2:]
+        project = lambda points: (points @ self.K.T)[:, :2] / points[:, 2:]
+        left = project(current)
+        right_u = left[:, 0] - fx * baseline / current[:, 2]
+        keyframe_disparity = fx * baseline / self.points[:, 2]
+        right_u[::4] = np.nan  # Missing right observations are allowed.
+
+        start_rotation = Rotation.from_euler("x", 0.5, degrees=True).as_matrix() @ truth[:3, :3]
+        start_depths = 1.0 / (self.points[:, 2] * 1.05)
+        R, t, rho = refine_two_view_stereo(
+            self.K, baseline, start_rotation, truth[:3, 3] + 0.005, rays, start_depths,
+            keyframe_disparity, left, right_u, iterations=30,
+        )
+        np.testing.assert_allclose(R, truth[:3, :3], atol=1e-6)
+        np.testing.assert_allclose(t, truth[:3, 3], atol=1e-6)
+        np.testing.assert_allclose(rho, 1.0 / self.points[:, 2], rtol=1e-5)
+
+    def test_refinement_accepts_points_anchored_in_an_older_keyframe(self):
+        fx, baseline = self.K[0, 0], 0.05
+        active_from_older = np.eye(4)
+        active_from_older[:3, :3] = Rotation.from_euler("y", 4.0, degrees=True).as_matrix()
+        active_from_older[:3, 3] = [-0.03, 0.01, -0.02]
+        truth = np.eye(4)
+        truth[:3, :3] = Rotation.from_euler("z", 1.0, degrees=True).as_matrix()
+        truth[:3, 3] = [0.01, 0.0, 0.02]
+
+        older = self.points[::2]  # Coordinates in the older keyframe.
+        active = self.points[1::2]
+        older_in_active = older @ active_from_older[:3, :3].T + active_from_older[:3, 3]
+        rays = np.vstack((older / older[:, 2:] @ active_from_older[:3, :3].T, active / active[:, 2:]))
+        offsets = np.vstack((np.tile(active_from_older[:3, 3], (len(older), 1)), np.zeros((len(active), 3))))
+        anchor_depths = np.concatenate((older[:, 2], active[:, 2]))
+        current = np.vstack((older_in_active, active)) @ truth[:3, :3].T + truth[:3, 3]
+        left = (current @ self.K.T)[:, :2] / current[:, 2:]
+        R, t, rho = refine_two_view_stereo(
+            self.K, baseline, np.eye(3), np.zeros(3), rays, 1.0 / (anchor_depths * 0.97),
+            fx * baseline / anchor_depths, left, left[:, 0] - fx * baseline / current[:, 2],
+            anchor_offsets=offsets, iterations=30,
+        )
+        np.testing.assert_allclose(R, truth[:3, :3], atol=1e-6)
+        np.testing.assert_allclose(t, truth[:3, 3], atol=1e-6)
+        np.testing.assert_allclose(rho, 1.0 / anchor_depths, rtol=1e-5)
+
+
+class GyroIntegratorTest(unittest.TestCase):
+    def test_constant_rate_integrates_into_camera_frame(self):
+        times = np.arange(0.0, 101.0, 5.0)
+        imu = np.zeros((len(times), 7))
+        imu[:, 0] = times
+        imu[:, 6] = 30.0  # deg/s about the IMU z axis.
+        imu_to_camera = np.eye(4)
+        imu_to_camera[:3, :3] = Rotation.from_euler("x", 90, degrees=True).as_matrix()
+        rotation = GyroIntegrator(imu, imu_to_camera).relative_rotation(10.0, 43.3)
+        expected_axis = imu_to_camera[:3, :3] @ [0, 0, 1]
+        expected = Rotation.from_rotvec(np.radians(30.0 * 0.0333) * expected_axis).as_matrix()
+        np.testing.assert_allclose(rotation, expected, atol=1e-9)
+
+    def test_interval_outside_imu_coverage_returns_none(self):
+        imu = np.zeros((3, 7))
+        imu[:, 0] = [0.0, 5.0, 10.0]
+        self.assertIsNone(GyroIntegrator(imu, np.eye(4)).relative_rotation(200.0, 233.0))
 
 
 class RigidEvaluationTest(unittest.TestCase):

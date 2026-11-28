@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 from config import DEFAULT_DATA_DIR, DEFAULT_OUTPUT_DIR, StereoVOConfig
 from data_loader import SequenceData
 from evaluation import evaluate
+from imu import GyroIntegrator
 from vo_engine import MotionStep, StereoVO
 
 matplotlib.use("Agg")
@@ -123,7 +124,9 @@ def run(args: argparse.Namespace) -> None:
     if output_dir.is_relative_to(data_root) or output_dir.is_relative_to(sequence_dir):
         raise ValueError("Choose an output directory outside the dataset.")
     data = SequenceData.load(sequence_dir)
-    engine = StereoVO(data.calibration, StereoVOConfig())
+    config = StereoVOConfig.from_overrides(getattr(args, "config_overrides", None) or {})
+    engine = StereoVO(data.calibration, config)
+    gyro = None if getattr(args, "no_imu", False) else GyroIntegrator(data.imu, data.calibration.imu_to_left_camera)
     cv2.setNumThreads(2)
 
     poses, steps = [], []
@@ -139,7 +142,12 @@ def run(args: argparse.Namespace) -> None:
     with closing(data.stereo_frames(args.max_frames)) as frames:
         for index, left, right in frames:
             frame_start = perf_counter()
-            step, overlay = engine.process(left, right, debug=args.debug and debug_overlay is None)
+            imu_rotation = None
+            if gyro is not None and index > 0:
+                imu_rotation = gyro.relative_rotation(data.timestamps[index - 1], data.timestamps[index])
+            step, overlay = engine.process(
+                left, right, debug=args.debug and debug_overlay is None, imu_rotation=imu_rotation
+            )
             if overlay is not None:
                 debug_overlay = overlay
             pose = pose @ step.relative_transform
@@ -171,6 +179,16 @@ def run(args: argparse.Namespace) -> None:
         print(f"Rigid-aligned position RMSE: {metrics['evaluation']['position_rmse_m']:.4f} m")
 
 
+def parse_overrides(items: list[str]) -> dict[str, str]:
+    overrides = {}
+    for item in items:
+        key, separator, value = item.partition("=")
+        if not separator or not key.strip():
+            raise ValueError(f"Expected KEY=VALUE, got {item!r}")
+        overrides[key.strip()] = value.strip()
+    return overrides
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Metric stereo visual odometry for the hackaTUM dataset.")
     parser.add_argument("--sequence", default="seq01", choices=[f"seq{i:02d}" for i in range(1, 21)])
@@ -180,11 +198,20 @@ def main() -> None:
     parser.add_argument("--no-gui", action="store_true", help="Run headless (the default).")
     parser.add_argument("--debug", action="store_true", help="Save one image showing successful temporal tracks.")
     parser.add_argument("--log-every", type=int, default=20, help="Log every N frames (0 disables frame logs).")
+    parser.add_argument("--no-imu", action="store_true", help="Ignore the gyroscope for tracking and fallback.")
+    parser.add_argument(
+        "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+        help="Override a StereoVOConfig field, e.g. --set use_keyframes=false (repeatable).",
+    )
     args = parser.parse_args()
     if args.max_frames is not None and args.max_frames < 1:
         parser.error("--max-frames must be positive.")
     if args.log_every < 0:
         parser.error("--log-every must be nonnegative.")
+    try:
+        args.config_overrides = parse_overrides(args.overrides)
+    except ValueError as error:
+        parser.error(str(error))
     try:
         run(args)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error) as error:
