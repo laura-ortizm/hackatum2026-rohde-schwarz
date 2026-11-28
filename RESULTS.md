@@ -76,7 +76,6 @@ preintegrated IMU. The leftover position residual measures how precisely the IMU
 - Estimated |g| per sequence 9.65–10.02 m/s² (gravity and accelerometer bias are only weakly separable over 20 s) → in A2, estimate g as a free 3-vector or fix |g| and estimate the bias.
 - Bias Jacobians checked against finite differences (max error ~1e-8). Audited twice with Astra (Codex); remaining note: lever arm uses the raw gyro (effect ~6e-5 m/s², negligible).
 
-<<<<<<< HEAD
 ## Task B — fast-motion front-end (Esteban) — `ba_fast_b`
 
 Same BA as the 1.980 mm run: `python code/run_ba_tracks.py out/esteban_runs/fast_b ba_fast_b --keyframe-every 3 --sigma-gyro-deg 0.01`.
@@ -118,7 +117,6 @@ What was kept, from the seq10 / seq01 sweeps:
 The gyro KLT seed (`OPTFLOW_USE_INITIAL_FLOW`) is slightly worse on seq10 (5.585 vs 5.565 mm) because the camera–IMU offset is not applied in the front-end. The pose tracker still uses the gyro. Exported tracks let the pyramid search from scratch.
 
 Strict re-id: 11×11 NCC ≥ 0.96, peak gap 0.08, search 3 px (5 px when fast or blurry), disparity within 0.75 px, memory 12 frames, no geometry grace. A failed right match keeps the point id with `u_right` NaN. On a fast frame (gyro ≥ 18 °/s, or raw Laplacian below 0.65× its recent median) the forward-backward gate opens from 0.5 px to 1.25 px and a lost left track can coast for 2 frames if its patch is still nearby. The running 3D point is not updated on those frames.
-=======
 ## A2 – Accelerometer terms in the bundle adjustment — `code/bundle_adjust.py` (`--accel`)
 New unknowns: velocity per keyframe, gravity vector, accelerometer bias (prior σ = 0.3 m/s²). Residuals r_v, r_p from
 `imu_preint.preintegrate`, whitened with the preintegration covariance; analytic Jacobians checked against finite
@@ -207,4 +205,3 @@ through blur). Passed through the current BA (`--keyframe-every 2 --sigma-gyro-d
 | Version | Pos (mm) | Ori (°) |
 |---|---|---|
 | **hybrid_v6** = positions = mean of `ba_acc_kf2` and `ba_fastb_kf2acc` (`ensemble.py`) + orientation `ens_ori_D` | **1.819** | **0.1904** |
->>>>>>> origin/feat/ba-backend
