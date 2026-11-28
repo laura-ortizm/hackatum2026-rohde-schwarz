@@ -123,7 +123,7 @@ def run(args: argparse.Namespace) -> None:
     if output_dir.is_relative_to(data_root) or output_dir.is_relative_to(sequence_dir):
         raise ValueError("Choose an output directory outside the dataset.")
     data = SequenceData.load(sequence_dir)
-    engine = StereoVO(data.calibration, StereoVOConfig())
+    engine = StereoVO(data.calibration, StereoVOConfig(stereo_cross_check=args.stereo_cross_check))
     cv2.setNumThreads(2)
 
     poses, steps = [], []
@@ -133,7 +133,8 @@ def run(args: argparse.Namespace) -> None:
     print(
         f"{args.sequence}: {data.calibration.width}x{data.calibration.height} stereo, "
         f"{len(data.timestamps)} timestamps, {len(data.imu)} IMU samples, "
-        f"baseline={data.calibration.baseline_m:.5f} m",
+        f"baseline={data.calibration.baseline_m:.5f} m, "
+        f"stereo cross-check={'on' if args.stereo_cross_check else 'off'}",
         flush=True,
     )
     with closing(data.stereo_frames(args.max_frames)) as frames:
@@ -179,6 +180,9 @@ def main() -> None:
     parser.add_argument("--max-frames", type=int, help="Process only the first N pairs.")
     parser.add_argument("--no-gui", action="store_true", help="Run headless (the default).")
     parser.add_argument("--debug", action="store_true", help="Save one image showing successful temporal tracks.")
+    parser.add_argument(
+        "--stereo-cross-check", action="store_true", help="Require stereo matches to return to the original corner."
+    )
     parser.add_argument("--log-every", type=int, default=20, help="Log every N frames (0 disables frame logs).")
     args = parser.parse_args()
     if args.max_frames is not None and args.max_frames < 1:

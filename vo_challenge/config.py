@@ -22,3 +22,5 @@ class StereoVOConfig:
     ransac_threshold_px: float = 1.5
     min_inliers: int = 20
     min_inlier_ratio: float = 0.45
+    stereo_cross_check: bool = False
+    stereo_round_trip_error_px: float = 1.0

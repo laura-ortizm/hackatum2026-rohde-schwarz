@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import ceil, floor, hypot
 
 import cv2
 import numpy as np
@@ -46,6 +47,8 @@ class StereoVO:
         self.focal_baseline = self.K[0, 0] * calibration.baseline_m
         self.min_disparity = self.focal_baseline / config.max_depth_m
         self.max_disparity = self.focal_baseline / config.min_depth_m
+        self.min_search_disparity = floor(self.min_disparity)
+        self.max_search_disparity = ceil(self.max_disparity)
         self.previous: StereoFeatures | None = None
         self.lk_params = {
             "winSize": (21, 21),
@@ -72,49 +75,73 @@ class StereoVO:
                     points.append(corners.reshape(-1, 2) + np.array([left, top], dtype=np.float32))
         return np.concatenate(points) if points else np.empty((0, 2), dtype=np.float32)
 
-    def _stereo_features(self, left: np.ndarray, right: np.ndarray) -> StereoFeatures:
-        corners = self.detect(left)
+    def _match_stereo_patch(
+        self, source: np.ndarray, target: np.ndarray, x: int, y: int, *, search_left: bool
+    ) -> tuple[float, int] | None:
         radius = self.config.stereo_patch_radius
         tolerance = self.config.stereo_row_tolerance
-        h, w = left.shape
+        h, w = source.shape
+        if not (radius <= x < w - radius and radius + tolerance <= y < h - radius - tolerance):
+            return None
+
+        # The right pixel is left of the left pixel. The reverse search goes right.
+        if search_left:
+            low, high = x - self.max_search_disparity, x - self.min_search_disparity
+        else:
+            low, high = x + self.min_search_disparity, x + self.max_search_disparity
+        x_min, x_max = max(radius, low), min(w - radius - 1, high)
+        if x_min >= x_max:
+            return None
+
+        patch = source[y - radius:y + radius + 1, x - radius:x + radius + 1]
+        if patch.std() < 6:
+            return None
+        search_y = y - tolerance
+        search = target[
+            search_y - radius:y + tolerance + radius + 1,
+            x_min - radius:x_max + radius + 1,
+        ]
+        scores = cv2.matchTemplate(search, patch, cv2.TM_CCOEFF_NORMED)
+        row, col = np.unravel_index(np.argmax(scores), scores.shape)
+        peak = scores[row, col]
+        if peak < self.config.stereo_min_correlation:
+            return None
+
+        # Distinct horizontal peaks indicate ambiguous depth, even on neighboring rows.
+        left_peak = np.max(scores[:, :max(0, col - 2)], initial=-1.0)
+        right_peak = np.max(scores[:, col + 3:], initial=-1.0)
+        if peak - max(left_peak, right_peak) < self.config.stereo_min_peak_gap:
+            return None
+
+        shift = 0.0
+        if 0 < col < scores.shape[1] - 1:
+            before, after = scores[row, col - 1], scores[row, col + 1]
+            curvature = before - 2.0 * peak + after
+            if curvature < -1e-6:
+                shift = 0.5 * (before - after) / curvature
+        return x_min + col + shift, search_y + row
+
+    def _stereo_features(self, left: np.ndarray, right: np.ndarray) -> StereoFeatures:
+        corners = self.detect(left)
         pixels, disparities = [], []
         for corner in corners:
             x, y = map(int, corner)
-            if not (radius <= x < w - radius and radius + tolerance <= y < h - radius - tolerance):
+            match = self._match_stereo_patch(left, right, x, y, search_left=True)
+            if match is None:
                 continue
-
-            # Correspondences lie near the same row, to the left in the right image.
-            x_min = max(radius, x - int(np.ceil(self.max_disparity)))
-            x_max = min(w - radius - 1, x - int(np.floor(self.min_disparity)))
-            if x_min >= x_max:
-                continue
-            patch = left[y - radius:y + radius + 1, x - radius:x + radius + 1]
-            if patch.std() < 6:
-                continue
-            search = right[
-                y - tolerance - radius:y + tolerance + radius + 1,
-                x_min - radius:x_max + radius + 1,
-            ]
-            scores = cv2.matchTemplate(search, patch, cv2.TM_CCOEFF_NORMED)
-            row, col = np.unravel_index(np.argmax(scores), scores.shape)
-            peak = scores[row, col]
-            if peak < self.config.stereo_min_correlation:
-                continue
-
-            # Distinct horizontal peaks indicate ambiguous depth, even on neighboring rows.
-            left_peak = np.max(scores[:, :max(0, col - 2)], initial=-1.0)
-            right_peak = np.max(scores[:, col + 3:], initial=-1.0)
-            if peak - max(left_peak, right_peak) < self.config.stereo_min_peak_gap:
-                continue
-
-            shift = 0.0
-            if 0 < col < scores.shape[1] - 1:
-                before, after = scores[row, col - 1], scores[row, col + 1]
-                curvature = before - 2.0 * peak + after
-                if curvature < -1e-6:
-                    shift = 0.5 * (before - after) / curvature
+            right_x, right_y = match
+            if self.config.stereo_cross_check:
+                # A patch must be centered on a whole pixel for the reverse search.
+                returned = self._match_stereo_patch(
+                    right, left, round(right_x), right_y, search_left=False
+                )
+                if (
+                    returned is None
+                    or hypot(returned[0] - x, returned[1] - y) > self.config.stereo_round_trip_error_px
+                ):
+                    continue
             pixels.append(corner)
-            disparities.append(x - (x_min + col + shift))
+            disparities.append(x - right_x)
 
         pixels = np.asarray(pixels, dtype=np.float32).reshape(-1, 2)
         disparities = np.asarray(disparities, dtype=np.float64)

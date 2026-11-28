@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -13,8 +14,8 @@ from vo_engine import MotionStep, StereoVO, invert_rigid
 class StereoGeometryTest(unittest.TestCase):
     def setUp(self):
         self.K = np.array([[370.0, 0, 320], [0, 370.0, 240], [0, 0, 1]])
-        calibration = Calibration(self.K, 640, 480, 30, 0.05, np.eye(4))
-        self.vo = StereoVO(calibration, StereoVOConfig())
+        self.calibration = Calibration(self.K, 640, 480, 30, 0.05, np.eye(4))
+        self.vo = StereoVO(self.calibration, StereoVOConfig())
         rng = np.random.default_rng(12)
         self.points = rng.uniform([-0.5, -0.3, 0.8], [0.5, 0.3, 3.0], size=(100, 3))
 
@@ -52,9 +53,33 @@ class StereoGeometryTest(unittest.TestCase):
         left = rng.integers(0, 256, size=(480, 640), dtype=np.uint8)
         right = np.zeros_like(left)
         right[:, :-20] = left[:, 20:]
-        stereo = self.vo._stereo_features(left, right)
-        self.assertGreater(len(stereo.points_3d), 100)
-        self.assertAlmostEqual(np.median(stereo.points_3d[:, 2]), 370 * 0.05 / 20, places=3)
+        for cross_check in (False, True):
+            with self.subTest(cross_check=cross_check):
+                vo = StereoVO(self.calibration, StereoVOConfig(stereo_cross_check=cross_check))
+                stereo = vo._stereo_features(left, right)
+                self.assertGreater(len(stereo.points_3d), 100)
+                self.assertAlmostEqual(np.median(stereo.points_3d[:, 2]), 370 * 0.05 / 20, places=3)
+
+    def test_stereo_cross_check_rejects_a_match_that_returns_to_a_different_corner(self):
+        rng = np.random.default_rng(20)
+        left = np.zeros((480, 640), dtype=np.uint8)
+        right = np.zeros_like(left)
+        exact = rng.integers(0, 256, size=(11, 11), dtype=np.uint8)
+        similar = np.clip(exact + rng.normal(0, 39, exact.shape), 0, 255).astype(np.uint8)
+        left[235:246, 315:326] = similar  # Detected corner at x=320.
+        left[235:246, 339:350] = exact   # The reverse search prefers x=344.
+        right[235:246, 295:306] = exact
+        corner = np.array([[320, 240]], dtype=np.float32)
+
+        with patch.object(self.vo, "detect", return_value=corner):
+            self.assertEqual(self.vo._stereo_features(left, right).stereo_matches, 1)
+
+        checked = StereoVO(self.calibration, StereoVOConfig(stereo_cross_check=True))
+        returned = checked._match_stereo_patch(right, left, 300, 240, search_left=False)
+        self.assertIsNotNone(returned)
+        self.assertAlmostEqual(returned[0], 344, delta=0.5)
+        with patch.object(checked, "detect", return_value=corner):
+            self.assertEqual(checked._stereo_features(left, right).stereo_matches, 0)
 
     def test_blank_images_keep_pose_and_flag_untrusted_step(self):
         blank = np.zeros((480, 640, 3), dtype=np.uint8)

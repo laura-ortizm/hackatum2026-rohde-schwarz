@@ -43,6 +43,23 @@ The default output root is `vo_challenge/output`. A run writes to a subdirectory
 its sequence. Use different output roots to retain multiple runs of the same sequence.
 The default dataset and output folders are ignored by Git.
 
+### Compare bidirectional stereo matching
+
+Enable `--stereo-cross-check` to search back from the matched right patch to the
+left image and require a return within one pixel of the original corner. This test
+runs on each candidate match before depth calculation. Compare two complete runs
+of the same recording to measure its effect on pose accuracy and tracking.
+
+```bash
+python vo_challenge/main.py --sequence seq10 --output-dir vo_challenge/output/stereo-ab-control
+python vo_challenge/main.py --sequence seq10 --output-dir vo_challenge/output/stereo-ab-reverse --stereo-cross-check
+```
+
+Use `metrics.json` for trajectory errors, failed steps, and processing time. The
+`stereo_matches` column in `trajectory.csv` reports accepted matches from the
+reference pair. A drop in matches can have several causes, including repeated
+patterns, changes in visibility, and blur.
+
 ### How a pose is estimated
 
 1. Read the left and right frames at the same index and attach the corresponding
