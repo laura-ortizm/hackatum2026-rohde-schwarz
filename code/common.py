@@ -42,7 +42,7 @@ def load_calib(seq):
 
 def load_reference(seq):
     p = os.path.join(seq_dir(seq), "trajectory.txt")
-    return np.loadtxt(p) if os.path.exists(p) else None
+    return np.loadtxt(p, ndmin=2) if os.path.exists(p) else None
 
 
 def write_trajectory(path, t, pos, quat_xyzw):

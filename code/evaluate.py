@@ -30,11 +30,13 @@ def parse_traj_file(path):
     rows = []
     with open(path) as f:
         lines = f.read().splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()  # trailing newlines are harmless
     for i, line in enumerate(lines):
         s = line.strip()
         if not s:
-            continue
-        parts = s.replace(",", " ").split()
+            raise InvalidFile(f"{path}: empty line {i + 1}")
+        parts = s.split()  # official format is whitespace-separated
         try:
             vals = [float(x) for x in parts]
         except ValueError:
@@ -51,10 +53,12 @@ def parse_traj_file(path):
         raise InvalidFile(f"{path}: non-finite values")
     if len(np.unique(a[:, 0])) != len(a):
         raise InvalidFile(f"{path}: duplicate timestamps")
-    n = np.linalg.norm(a[:, 4:8], axis=1)
-    if np.any(n < 1e-9):
+    q = a[:, 4:8]
+    m = np.abs(q).max(axis=1, keepdims=True)
+    if np.any(m == 0):
         raise InvalidFile(f"{path}: zero quaternion")
-    a[:, 4:8] /= n[:, None]
+    q = q / m  # rescale first so huge values cannot overflow the norm
+    a[:, 4:8] = q / np.linalg.norm(q, axis=1, keepdims=True)
     return a
 
 
