@@ -93,4 +93,9 @@ Also report track-length median / p90 and obs/frame min for seq10 and seq19.
 7. Score: `python code/evaluate.py out/orbslam3_si`. Then test it in the ensemble:
    `python code/ensemble.py ens_test esteban_v2 esteban_v5 ba_kf3_g0.01 ba_v4_g0.01 orbslam3_si` and evaluate.
 
-**Success:** any of (a) ORB-SLAM3 alone better than 2.0 mm or 0.19°; (b) adding it to the ensemble lowers position or orientation on seq01–10 in most sequences. All 20 sequences must be run for it to be usable in the submission.
+**Success:** any of (a) ORB-SLAM3 alone better than 1.9 mm or 0.19°; (b) adding it to the ensemble lowers position or orientation on seq01–10 in most sequences. All 20 sequences must be run for it to be usable in the submission.
+
+**Plugging the result in (ready):** once all 20 sequences are in `out/orbslam3_si/`, run
+`python code/try_external.py orbslam3_si` (evaluates it and tests it in the position and orientation ensembles,
+counting how many sequences improve) and `--build` to rebuild the submission only if it improves consistently
+(lower mean AND at least 7/10 sequences better).
