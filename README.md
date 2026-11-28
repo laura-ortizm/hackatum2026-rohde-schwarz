@@ -4,8 +4,8 @@ Camera trajectory estimation and portable radar applications
 ## Stereo visual odometry
 
 The front end estimates the left camera's position and orientation from the challenge stereo videos.
-It runs on a CPU, streams one stereo pair at a time, and works without the Kalman module, IMU
-fusion, or back-end optimization.
+It runs on a CPU and streams one stereo pair at a time. The gyroscope only guides feature tracking
+and bridges failed visual steps; there is no Kalman filter or global back-end optimization.
 
 ### Setup and run
 
@@ -37,7 +37,18 @@ python -m unittest discover -s vo_challenge -v
 
 Omit `--max-frames` for a complete run. The program is always headless. Add `--debug` to
 save an image of the first successful set of tracked inliers. Use `--log-every 0` to turn
-off per-frame logs.
+off per-frame logs. `--no-imu` ignores the gyroscope, and `--set key=value` (repeatable)
+overrides any field of `StereoVOConfig` in `vo_challenge/config.py`, for example
+`--set use_keyframes=false`.
+
+To evaluate several sequences in parallel and print a summary table, run the benchmark. It
+writes each sequence to `vo_challenge/output/<run-name>/<seq>/` and accepts the same
+`--set` and `--no-imu` options.
+
+```bash
+python vo_challenge/benchmark.py --data-dir /path/to/dataset --run-name my_run
+python vo_challenge/benchmark.py --data-dir /path/to/dataset --run-name my_run --compare baseline_main --summary-only
+```
 
 The default output root is `vo_challenge/output`. A run writes to a subdirectory named after
 its sequence. Use different output roots to retain multiple runs of the same sequence.
@@ -49,22 +60,34 @@ The default dataset and output folders are ignored by Git.
    `timestamp_ms` from the CSV. The dataset provides rectified images, so the same point
    should appear on nearly the same image row in both cameras. The loader reads and validates
    each sequence's own calibration.
-2. Divide the left image into a grid and detect Shi–Tomasi corners in each cell. A corner is a
-   small patch with distinct brightness changes in two directions, which helps it stay
-   identifiable between images. The grid spreads the selected corners across the image.
-3. Search along the matching row in the right image. The horizontal shift, called
-   disparity, is `d = x_left - x_right`. Depth is `Z = fx * baseline_m / d`. Since
-   the baseline is in meters and `fx` and `d` are in pixels, `Z` is in meters.
-   Discard ambiguous matches and depths outside 0.15–8 m.
-4. Use pyramidal Lucas–Kanade optical flow to find the left-image points in the next
-   left frame. A pyramid starts with smaller images to handle larger movement.
-   Discard tracks that fail to return to the starting point when tracked backwards.
-5. Use OpenCV PnP with RANSAC to find the pose that projects the previous frame's 3D
-   points onto their new pixels. RANSAC tries fits from subsets of tracks and keeps matches
-   that agree with the fitted pose. These agreeing matches are the inliers.
-6. Invert the fitted transform before chaining it. If there are too few reliable tracks
-   or the fit fails validation, emit an identity step and carry the last pose forward.
-   Use the new stereo frame as the reference for the next pair so tracking can resume.
+2. Convert both images to grayscale and apply mild CLAHE (local contrast equalization), which
+   brings out texture on dark clothing and skin.
+3. Divide the left image into a 6×8 grid and detect Shi–Tomasi corners in each cell, then refine
+   them to subpixel accuracy with `cornerSubPix`. A corner is a small patch with distinct
+   brightness changes in two directions, which helps it stay identifiable between images.
+   The grid spreads the selected corners across the image.
+4. Search along the matching row in the right image with normalized cross-correlation on a
+   patch sampled at the exact subpixel corner. Then refine the match with a one-dimensional
+   Lucas–Kanade step along the row, which avoids the integer bias of the correlation peak.
+   The horizontal shift, called disparity, is `d = x_left - x_right`. Depth is
+   `Z = fx * baseline_m / d`. Since the baseline is in meters and `fx` and `d` are in pixels,
+   `Z` is in meters. Discard ambiguous matches and depths outside 0.15–8 m.
+5. These stereo points form a keyframe. Each following frame is tracked against the keyframe
+   rather than only against the previous frame, which keeps drift from accumulating at every
+   frame. Pyramidal Lucas–Kanade optical flow finds the keyframe points in the current left
+   image. The gyroscope rotation between the two frames predicts where each point moved
+   (`H = K R^T K^-1`), which keeps tracks alive during fast wrist turns. Tracks that fail to
+   return to the starting point when tracked backwards are discarded.
+6. Use OpenCV PnP with RANSAC to find the pose that projects the keyframe's 3D points onto
+   their new pixels, then polish it with Levenberg–Marquardt on the inliers.
+7. Refine the pose jointly with each point's inverse depth, using the keyframe disparity and the
+   current left and right pixels, with a robust Huber loss. Points beyond a few meters have
+   uncertain depth with the 5 cm baseline, and in this formulation they mainly constrain
+   rotation.
+8. Start a new keyframe when too few keyframe points remain tracked or the camera moved or
+   turned too far. If a step fails validation, re-anchor on the previous frame and retry once.
+   If it still fails, emit the gyroscope rotation with a damped constant-velocity translation,
+   mark the step untrusted, and start a new keyframe so tracking can resume.
 
 ### Output and handoff
 
@@ -84,8 +107,8 @@ the first frame.
 | `poses` | `(N, 4, 4)` | `T_world_from_camera` |
 | `inliers` | `(N,)` | RANSAC inlier counts |
 | `trust_vo` | `(N,)` | Boolean indicating that a motion estimate passed validation |
-| `detected_features`, `stereo_matches`, `valid_3d_points` | `(N,)` | Counts from the reference stereo pair, which is the previous pair after initialization |
-| `tracked_features`, `inlier_ratio` | `(N,)` | Accepted forward/backward tracks and the fraction of them accepted by RANSAC |
+| `detected_features`, `stereo_matches`, `valid_3d_points` | `(N,)` | Counts from the reference stereo pair, which is the active keyframe |
+| `tracked_features`, `inlier_ratio` | `(N,)` | Accepted forward/backward tracks and the fraction of them kept after RANSAC and refinement |
 | `reprojection_error_px` | `(N,)` | Median pixel error of the accepted inliers, or `-1` when unavailable |
 | `tracking_status` | `(N,)` | `INIT`, `TRACKING`, `LOW_TRACKS`, `PNP_FAILED`, `LOW_INLIERS`, or `INVALID_POSE` |
 
@@ -106,8 +129,10 @@ source frame into the destination frame. Here `poses[k] = poses[k-1] @ steps[k]`
 The `@` operator multiplies matrices. Read this product from right to left to map a
 point from the current camera into the previous camera, then into the world frame.
 The first pose and step are identity and `trust_vo[0]` is false because there is
-no previous frame. A failed step after initialization also has `trust_vo=False`
-and an identity step. The missing motion can bias the trajectory after that point.
+no previous frame. A failed step after initialization also has `trust_vo=False`. Its
+step carries the gyroscope rotation (or a damped copy of the previous rotation when no IMU
+sample covers the interval) and half of the previous translation. A back end should treat
+these steps as low-confidence predictions.
 
 The world axes are those of the first rectified left camera. Camera X points right,
 Y down, and Z forward. The IMU timestamps share the camera CSV time base.
@@ -115,9 +140,10 @@ The loader retains IMU samples in the raw `timestamp_ms, ax, ay, az, gx, gy, gz`
 column order and calibration gives `T_left_camera_from_imu`. Acceleration is in
 m/s² and gyroscope readings are in degrees/s. Use the timestamps to associate
 measurements with frame intervals and check IMU coverage at each interval boundary.
-The IMU stream ends slightly before the last camera timestamp in these recordings.
-IMU data is loaded for handoff and validation. The pose estimator uses only the two
-camera streams.
+The IMU stream ends slightly before the last camera timestamp in these recordings, so
+`vo_challenge/imu.py` holds the final gyroscope sample over that short gap. The integrated
+gyroscope rotation matches the ground-truth frame-to-frame rotation to about 0.02° per frame.
+Accelerometer data is not used.
 
 ### Evaluation
 
@@ -127,6 +153,16 @@ the camera orientations and the position scale stays fixed. Angular metrics are
 omitted when the fitted position alignment cannot determine a unique rotation.
 The exported poses are the raw front-end estimates. The metrics are for local
 comparison with ground truth.
+
+Full runs of `seq01`–`seq10` with `benchmark.py` give the following rigid-aligned errors.
+`frame-to-frame` is the earlier front end, which tracked each frame only against the previous one.
+
+| Front end | Mean position RMSE | Median position RMSE | Mean orientation error | Failed steps |
+| --- | --- | --- | --- | --- |
+| frame-to-frame | 25.1 mm | 20.2 mm | 5.26° | 22 |
+| keyframe local map (current) | 2.6 mm | 1.7 mm | 0.79° | 1 |
+
+`seq10`, the fastest sequence, accounts for most of the remaining error (10.2 mm).
 
 For submission, use full runs of `seq11`–`seq20`. Rename each sequence's
 `trajectory.txt` to its sequence name, such as `seq11.txt`, and put the ten text
