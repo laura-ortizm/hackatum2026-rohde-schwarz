@@ -92,3 +92,19 @@ dense pose block.
 | Version | Pos (mm) | Ori (°) |
 |---|---|---|
 | **hybrid_v4** = positions from `ba_acc_all_0.02` + orientation `ens_ori_D` | **1.892** | **0.1904** |
+
+## Out-of-the-box experiments (after A2)
+
+| Idea | Test | Result | Decision |
+|---|---|---|---|
+| Gyro calibration (misalignment / per-axis scale) fitted against the reference | in-sample BA on seq10/01/04/08 | fit suggests 1.2° + ±0.5 %, but BA gets **worse** (seq10 5.11 → 6.03 mm) | rejected: factory calibration is better; the "misalignment" is reference noise |
+| Camera vs IMU weight (σ_px) | seq10/01/04/08, then 9 calm seqs | calm seqs prefer σ_px 1.2–2.4 (1.535 → 1.51 mm, 6/9); fast seq10 prefers 0.5 | not adopted: needs a calm/fast rule chosen after seeing the data, with only one fast training sequence; gain 0.016 mm |
+| Exposure / latency time shift of the trajectory | fine sweep −10…+20 ms | global optimum 0 ms; per-seq optima scattered −5…+5 ms | rejected |
+| One BA on the union of the tracks of three front-end runs (v2+v4+v5) | 4 seqs, σ_px 0.5 / 0.87 / 1.2; then all 20 in the ensemble | orientation better alone, position worse; as an ensemble member 0.1925° (1/10 better) | rejected (duplicated, correlated observations) |
+| Constant disparity bias (scale depends on scene depth) | per-seq scale vs mean 1/d | correlation +0.17 | rejected |
+| Global scale correction (ours is 0.3 % larger than the reference in 7/10 seqs) | leave-one-out | median factor: 1.892 → 1.872 mm (7/10); mean factor: 1.897 | not adopted: scatter between sequences (±5 ‰) larger than the effect |
+| **Keyframe spacing with the accelerometer** | 4 seqs, then all 20 | every 2nd frame: **1.892 → 1.863 mm** (seq10 5.11 → 4.82); every frame: seq10 5.42 | **adopted** |
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v5** = positions from `ba_acc_kf2` (`--keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02`) + orientation `ens_ori_D` | **1.863** | **0.1904** |

@@ -34,7 +34,7 @@ from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import lsqr
 from scipy.spatial.transform import Rotation as R
 
-from common import TRAIN_SEQS, load_calib, load_imu, load_reference
+from common import gyro_correction, TRAIN_SEQS, load_calib, load_imu, load_reference
 
 G_NORM = 9.81
 
@@ -63,7 +63,7 @@ def imu_in_camera(seq, lever_arm=True):
     t, acc, gyr = load_imu(seq)
     T_ci = load_calib(seq)["T_cam_imu"]
     R_ci, r = T_ci[:3, :3], T_ci[:3, 3]
-    w = gyr @ R_ci.T
+    w = gyr @ R_ci.T @ gyro_correction().T
     f = acc @ R_ci.T
     if lever_arm:
         wdot = np.gradient(w, t * 1e-3, axis=0)
