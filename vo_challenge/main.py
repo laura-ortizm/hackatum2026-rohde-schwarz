@@ -141,6 +141,8 @@ def save_results(
     }
     if data.ground_truth is not None:
         metrics["evaluation"] = evaluate(poses, data.ground_truth[:n])
+    if engine is not None and engine.tracks is not None:
+        metrics["tracks"] = engine.tracks.stats()
     (directory / "metrics.json").write_text(
         json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -205,6 +207,16 @@ def run(args: argparse.Namespace) -> None:
         f"{metrics['failed_steps']} failed steps) to {output_dir}",
         flush=True,
     )
+    if "tracks" in metrics:
+        tracks = metrics["tracks"]
+        print(
+            f"tracks: n={tracks['tracks']} median={tracks['length_median']:.1f} "
+            f"mean={tracks['length_mean']:.1f} p90={tracks['length_p90']:.1f} "
+            f"obs/frame min={tracks['obs_per_frame_min']} "
+            f"drop flow/geom={tracks['dropped_flow']}/{tracks['dropped_geometry']} "
+            f"reid={tracks['reid']} coast={tracks['coast']} fast_frames={tracks['fast_frames']}",
+            flush=True,
+        )
     if "evaluation" in metrics:
         print(f"Rigid-aligned position RMSE: {metrics['evaluation']['position_rmse_m']:.4f} m")
 
