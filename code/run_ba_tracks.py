@@ -35,6 +35,8 @@ def run_one(seq, a):
     if a.sigma_gyro_deg is not None:
         q = Rot.from_matrix(d["poses_init"][:, :3, :3]).as_quat()
         td, bias, _ = estimate_td_from_traj(seq, ts, q)
+        if a.td_ms is not None:
+            td = a.td_ms
         info_extra.update(td_ms=td, bias_deg_s=np.rad2deg(bias).round(4).tolist())
         gyro, ok = gyro_relative_rotations(seq, ts, td, bias if a.use_bias else np.zeros(3))
         Rv = Rot.from_quat(q)
@@ -62,14 +64,17 @@ def main():
     ap.add_argument("--outlier-px", type=float, default=None)
     ap.add_argument("--sigma-gyro-deg", type=float, default=None, help="per-frame gyro std; enables gyro terms")
     ap.add_argument("--use-bias", action="store_true")
+    ap.add_argument("--td-ms", type=float, default=None, help="override the estimated time offset (tests only)")
     ap.add_argument("--sigma-acc", type=float, default=None, help="m/s^2; enables motion prior")
     ap.add_argument("--max-iter", type=int, default=20)
     ap.add_argument("--workers", type=int, default=5)
     a = ap.parse_args()
+    if a.td_ms is not None and a.use_bias:
+        ap.error("--td-ms cannot be combined with --use-bias (the bias is estimated for the estimated offset)")
     os.makedirs(os.path.join(OUT_DIR, a.method), exist_ok=True)
     with ProcessPoolExecutor(a.workers) as ex:
         for seq, info in ex.map(run_one, a.seqs, [a] * len(a.seqs)):
-            print(seq, {k: info[k] for k in info if k in ("reproj_median_px", "seconds", "n_obs", "td_ms", "iters", "removed_obs")}, flush=True)
+            print(seq, {k: info[k] for k in info if k in ("reproj_median_px", "seconds", "n_obs", "td_ms", "iters", "removed_obs", "final_cost", "gyro_cost")}, flush=True)
 
 
 if __name__ == "__main__":

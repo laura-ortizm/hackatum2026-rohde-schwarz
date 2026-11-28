@@ -81,7 +81,8 @@ class StereoBA:
         if gyro_dR is not None and sigma_gyro_deg is not None:
             self.gyro_ok = np.all(np.isfinite(gyro_dR), axis=1)        # NaN row = no IMU coverage
             self.gyro = Rot.from_rotvec(np.where(self.gyro_ok[:, None], gyro_dR, 0.0))
-            self.sigma_gyro = np.deg2rad(sigma_gyro_deg)
+            sg = np.deg2rad(np.asarray(sigma_gyro_deg, float))
+            self.sigma_gyro = np.broadcast_to(sg, (len(gyro_dR),)).copy()   # per-interval std
         self.sigma_acc = sigma_acc
         self.free = np.setdiff1d(np.arange(self.N), list(fixed))
         # observations grouped by point (for the Schur complement)
@@ -133,7 +134,7 @@ class StereoBA:
 
     def _gyro_res(self, Rm):
         Rk = Rot.from_matrix(Rm[:-1]); Rk1 = Rot.from_matrix(Rm[1:])
-        e = (self.gyro.inv() * Rk.inv() * Rk1).as_rotvec() / self.sigma_gyro
+        e = (self.gyro.inv() * Rk.inv() * Rk1).as_rotvec() / self.sigma_gyro[:, None]
         e[~self.gyro_ok] = 0.0
         return e
 
@@ -169,8 +170,8 @@ class StereoBA:
             for k in range(N - 1):
                 if not self.gyro_ok[k]:
                     continue
-                A = -(Rm[k + 1].T @ Rm[k]) / self.sigma_gyro
-                B = np.eye(3) / self.sigma_gyro
+                A = -(Rm[k + 1].T @ Rm[k]) / self.sigma_gyro[k]
+                B = np.eye(3) / self.sigma_gyro[k]
                 ik, ik1 = 6 * k, 6 * (k + 1)
                 H[ik:ik + 3, ik:ik + 3] += A.T @ A; H[ik1:ik1 + 3, ik1:ik1 + 3] += B.T @ B
                 H[ik:ik + 3, ik1:ik1 + 3] += A.T @ B; H[ik1:ik1 + 3, ik:ik + 3] += B.T @ A
@@ -338,12 +339,26 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
     if len(obs_ba) == 0:
         raise ValueError("no keyframe observations left after filtering")
 
-    use_gyro = gyro_dR is not None and keyframe_every == 1
+    use_gyro = gyro_dR is not None and sigma_gyro_deg is not None
     use_acc = sigma_acc is not None and keyframe_every == 1
-    if (gyro_dR is not None or sigma_acc is not None) and keyframe_every > 1:
-        info["warning"] = "gyro/motion prior disabled with keyframe_every > 1"
-    kw = dict(sigma_px=sigma_px, huber=huber, gyro_dR=gyro_dR if use_gyro else None,
-              sigma_gyro_deg=sigma_gyro_deg if use_gyro else None, sigma_acc=sigma_acc if use_acc else None)
+    if sigma_acc is not None and keyframe_every > 1:
+        info["warning"] = "motion prior disabled with keyframe_every > 1"
+    gyro_kf, sg = None, None
+    if use_gyro:
+        # compose the per-frame gyro increments between consecutive keyframes; NaN if any gap is uncovered
+        rows = []
+        for a, c in zip(kf[:-1], kf[1:]):
+            seg = gyro_dR[a:c]
+            if not np.all(np.isfinite(seg)):
+                rows.append(np.full(3, np.nan)); continue
+            Rc = Rot.identity()
+            for v in seg:
+                Rc = Rc * Rot.from_rotvec(v)
+            rows.append(Rc.as_rotvec())
+        gyro_kf = np.array(rows)
+        sg = sigma_gyro_deg * np.sqrt(np.diff(kf))          # random-walk growth over each span
+    kw = dict(sigma_px=sigma_px, huber=huber, gyro_dR=gyro_kf, sigma_gyro_deg=sg,
+              sigma_acc=sigma_acc if use_acc else None)
     nobs_kf = np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf))
     info["frames_without_obs"] = int((nobs_kf == 0).sum())
     # gauge: fix the best-observed keyframe (a poorly observed anchor drags the whole solution)
@@ -373,6 +388,9 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
 
     err, _ = ba.reprojection_errors(T_kf, X)
     info["reproj_median_px"] = float(np.median(err))
+    info["final_cost"] = float(ba.cost(T_kf[:, :3, :3], T_kf[:, :3, 3], X))
+    if ba.gyro is not None:
+        info["gyro_cost"] = float(0.5 * np.sum(ba._gyro_res(T_kf[:, :3, :3]) ** 2))
     T = T_init.copy()
     T[kf] = T_kf
     if keyframe_every > 1:  # non-keyframes: motion-only refinement against the optimised points
