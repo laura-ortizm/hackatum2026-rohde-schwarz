@@ -45,6 +45,26 @@ def save_plot(path: Path, positions: np.ndarray) -> None:
         plt.close(fig)
 
 
+def save_tracks(path: Path, data: SequenceData, poses: np.ndarray, obs: np.ndarray, keyframes: dict) -> None:
+    """Write bundle-adjustment input in the layout of code/synth_ba_data.py (obs columns:
+    frame_idx, point_id, u_left, v_left, u_right; u_right is NaN where the right match failed)."""
+    n = len(poses)
+    np.savez_compressed(
+        path,
+        K=data.calibration.camera_matrix,
+        baseline=data.calibration.baseline_m,
+        timestamps=data.timestamps[:n],
+        poses_init=poses,
+        obs=obs,
+        obs_frame=obs[:, 0].astype(np.int32),
+        obs_point_id=obs[:, 1].astype(np.int32),
+        obs_u_left=obs[:, 2].astype(np.float32),
+        obs_v_left=obs[:, 3].astype(np.float32),
+        obs_u_right=obs[:, 4].astype(np.float32),
+        **keyframes,
+    )
+
+
 def save_results(
     directory: Path,
     data: SequenceData,
@@ -52,6 +72,7 @@ def save_results(
     steps: list[MotionStep],
     elapsed: float,
     debug_overlay: np.ndarray | None,
+    engine: StereoVO | None = None,
 ) -> dict:
     n = len(steps)
     diagnostics = {
@@ -59,13 +80,22 @@ def save_results(
         for field in fields(MotionStep)
         if field.name != "relative_transform"
     }
+    keyframes = {}
+    if engine is not None:
+        keyframe_indices = engine.keyframe_indices
+        is_keyframe = np.zeros(n, dtype=bool)
+        is_keyframe[keyframe_indices] = True
+        keyframes = {"keyframe_indices": keyframe_indices, "is_keyframe": is_keyframe}
     np.savez_compressed(
         directory / "vo_frontend_output.npz",
         timestamps=data.timestamps[:n],
         relative_transforms=np.stack([step.relative_transform for step in steps]),
         poses=poses,
         **diagnostics,
+        **keyframes,
     )
+    if engine is not None and engine.tracks is not None:
+        save_tracks(directory / "tracks.npz", data, poses, engine.tracks.observations(), keyframes)
     positions = poses[:, :3, 3]
     quaternions = Rotation.from_matrix(poses[:, :3, :3]).as_quat()
     # Keep neighboring quaternion signs consistent for readers that interpolate.
@@ -167,7 +197,7 @@ def run(args: argparse.Namespace) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir, prefix=".export-") as temporary:
         staged = Path(temporary)
-        metrics = save_results(staged, data, np.stack(poses), steps, elapsed, debug_overlay)
+        metrics = save_results(staged, data, np.stack(poses), steps, elapsed, debug_overlay, engine)
         for artifact in staged.iterdir():
             artifact.replace(output_dir / artifact.name)
     print(

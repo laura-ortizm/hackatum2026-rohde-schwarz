@@ -146,6 +146,59 @@ class StereoGeometryTest(unittest.TestCase):
         np.testing.assert_allclose(rho, 1.0 / anchor_depths, rtol=1e-5)
 
 
+class PersistentTrackExportTest(unittest.TestCase):
+    def setUp(self):
+        self.K = np.array([[370.0, 0, 320], [0, 370.0, 240], [0, 0, 1]])
+        calibration = Calibration(self.K, 640, 480, 30, 0.05, np.eye(4))
+        self.vo = StereoVO(calibration, StereoVOConfig(export_tracks=True, track_cell_quota=4))
+
+    def _stereo_pair(self, seed: int, disparity: float = 18.0, shift: float = 0.0):
+        rng = np.random.default_rng(seed)
+        noise = rng.normal(size=(480, 640)).astype(np.float32)
+        texture = cv2.GaussianBlur(noise, (0, 0), 1.2)
+        left = cv2.normalize(texture, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+        matrix = np.float32([[1, 0, disparity], [0, 1, 0]])
+        right = cv2.warpAffine(left, matrix, (640, 480), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
+        if shift:
+            left = np.roll(left, int(round(shift)), axis=1)
+            right = np.roll(right, int(round(shift)), axis=1)
+        return left, right
+
+    def test_persistent_ids_survive_across_frames_and_export_ba_obs(self):
+        left0, right0 = self._stereo_pair(3)
+        left1, right1 = self._stereo_pair(3, shift=2)
+        left2, right2 = self._stereo_pair(3, shift=4)
+        self.vo.process(left0, right0)
+        self.vo.process(left1, right1)
+        self.vo.process(left2, right2)
+        obs = self.vo.tracks.observations()
+        self.assertGreater(len(obs), 0)
+        self.assertEqual(obs.shape[1], 5)
+        lengths = np.bincount(obs[:, 1].astype(np.int64))
+        self.assertGreaterEqual(lengths.max(), 2)
+        self.assertTrue(np.all(lengths[lengths > 0] >= 2))
+        # Same point_id must keep a single identity across frames.
+        for point_id in np.unique(obs[:, 1].astype(np.int32))[:8]:
+            rows = obs[obs[:, 1] == point_id]
+            self.assertGreaterEqual(len(rows), 2)
+            self.assertEqual(len(np.unique(rows[:, 0])), len(rows))
+
+    def test_tracks_npz_layout_matches_synth_ba_contract(self):
+        left, right = self._stereo_pair(5)
+        self.vo.process(left, right)
+        self.vo.process(*self._stereo_pair(5, shift=1))
+        obs = self.vo.tracks.observations()
+        self.assertTrue(np.issubdtype(obs.dtype, np.floating))
+        self.assertTrue(np.all(np.isfinite(obs[:, :4])))
+        # u_right may be NaN for individual frames; finite ones are left of u_left (positive disparity).
+        finite = np.isfinite(obs[:, 4])
+        self.assertTrue(finite.any())
+        self.assertTrue(np.all(obs[finite, 2] > obs[finite, 4]))
+        keyframes = self.vo.keyframe_indices
+        self.assertGreaterEqual(len(keyframes), 1)
+        self.assertEqual(keyframes.dtype, np.int32)
+
+
 class GyroIntegratorTest(unittest.TestCase):
     def test_constant_rate_integrates_into_camera_frame(self):
         times = np.arange(0.0, 101.0, 5.0)

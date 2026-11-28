@@ -61,9 +61,35 @@ class StereoVOConfig:
     # Older keyframes kept in the local map and jointly tracked with the active one (1 = active only).
     local_map_keyframes: int = 2
     local_map_min_tracks: int = 15
+    # Refuse to promote degraded frames unless tracking is completely lost.
+    keyframe_min_inlier_ratio: float = 0.35
+    keyframe_track_drop_fraction: float = 0.55
+    keyframe_health_window: int = 20
+    keyframe_lost_track_fraction: float = 0.12
 
     # Motion emitted for a failed visual step: gyro rotation plus damped constant velocity.
     fallback_velocity_damping: float = 0.5
+
+    # Soft gyro rotation prior inside the stereo LM polish (off by default: strong priors
+    # regress seq01/seq10; enable for ablation with --set use_gyro_prior_in_lm=true).
+    use_gyro_prior_in_lm: bool = False
+    gyro_prior_sigma_deg: float = 0.2
+    gyro_prior_max_inliers: int = 70
+    gyro_prior_max_inlier_ratio: float = 0.55
+    # Frame-to-frame PnP vs gyro sanity: large divergence with few inliers re-seeds LM from the gyro.
+    gyro_pnp_max_divergence_deg: float = 1.0
+    gyro_pnp_reseed_max_inliers: int = 40
+
+    # Persistent frame-to-frame tracks exported to tracks.npz for bundle adjustment (never used for the pose).
+    export_tracks: bool = True
+    track_max_forward_backward_error_px: float = 0.5
+    track_max_reprojection_px: float = 2.0
+    track_right_max_shift_px: float = 1.5
+    track_cell_quota: int = 10
+    track_min_distance_px: int = 10
+    track_spawn_min_quality: float = 0.03
+    # Number of stereo triangulations a track's world point averages before older ones start fading.
+    track_point_memory: float = 10.0
 
     @classmethod
     def from_overrides(cls, overrides: dict[str, str]) -> "StereoVOConfig":
