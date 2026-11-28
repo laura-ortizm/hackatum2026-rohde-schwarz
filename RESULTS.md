@@ -76,6 +76,7 @@ preintegrated IMU. The leftover position residual measures how precisely the IMU
 - Estimated |g| per sequence 9.65–10.02 m/s² (gravity and accelerometer bias are only weakly separable over 20 s) → in A2, estimate g as a free 3-vector or fix |g| and estimate the bias.
 - Bias Jacobians checked against finite differences (max error ~1e-8). Audited twice with Astra (Codex); remaining note: lever arm uses the raw gyro (effect ~6e-5 m/s², negligible).
 
+<<<<<<< HEAD
 ## Task B — fast-motion front-end (Esteban) — `ba_fast_b`
 
 Same BA as the 1.980 mm run: `python code/run_ba_tracks.py out/esteban_runs/fast_b ba_fast_b --keyframe-every 3 --sigma-gyro-deg 0.01`.
@@ -117,3 +118,93 @@ What was kept, from the seq10 / seq01 sweeps:
 The gyro KLT seed (`OPTFLOW_USE_INITIAL_FLOW`) is slightly worse on seq10 (5.585 vs 5.565 mm) because the camera–IMU offset is not applied in the front-end. The pose tracker still uses the gyro. Exported tracks let the pyramid search from scratch.
 
 Strict re-id: 11×11 NCC ≥ 0.96, peak gap 0.08, search 3 px (5 px when fast or blurry), disparity within 0.75 px, memory 12 frames, no geometry grace. A failed right match keeps the point id with `u_right` NaN. On a fast frame (gyro ≥ 18 °/s, or raw Laplacian below 0.65× its recent median) the forward-backward gate opens from 0.5 px to 1.25 px and a lost left track can coast for 2 frames if its patch is still nearby. The running 3D point is not updated on those frames.
+=======
+## A2 – Accelerometer terms in the bundle adjustment — `code/bundle_adjust.py` (`--accel`)
+New unknowns: velocity per keyframe, gravity vector, accelerometer bias (prior σ = 0.3 m/s²). Residuals r_v, r_p from
+`imu_preint.preintegrate`, whitened with the preintegration covariance; analytic Jacobians checked against finite
+differences (relative error < 1e-7). Points are still eliminated by the Schur complement; the IMU unknowns join the
+dense pose block.
+
+| Test | Result |
+|---|---|
+| Synthetic seq01 (true IMU + noise at the real covariance) | 0.190 → 0.163 mm, 0.0073 → 0.0062° |
+| Real seq10, σ_a sweep 0.005 / 0.01 / 0.02 / 0.038 / 0.08 | 5.84 / 5.31 / **5.11** / 5.24 / 5.61 mm (gyro only: 5.90) |
+| seq01–10, σ_a = 0.038 (χ² estimate) | 1.910 mm / 0.2143° |
+| **seq01–10, σ_a = 0.02** | **1.892 mm** / 0.2159° — better than gyro-only (1.980) in 9/10 seqs |
+| Estimated |g| (train / test) | 9.83–9.91 / 9.68–10.11 m/s² |
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v4** = positions from `ba_acc_all_0.02` + orientation `ens_ori_D` | **1.892** | **0.1904** |
+
+## Out-of-the-box experiments (after A2)
+
+| Idea | Test | Result | Decision |
+|---|---|---|---|
+| Gyro calibration (misalignment / per-axis scale) fitted against the reference | in-sample BA on seq10/01/04/08 | fit suggests 1.2° + ±0.5 %, but BA gets **worse** (seq10 5.11 → 6.03 mm) | rejected: factory calibration is better; the "misalignment" is reference noise |
+| Camera vs IMU weight (σ_px) | seq10/01/04/08, then 9 calm seqs | calm seqs prefer σ_px 1.2–2.4 (1.535 → 1.51 mm, 6/9); fast seq10 prefers 0.5 | not adopted: needs a calm/fast rule chosen after seeing the data, with only one fast training sequence; gain 0.016 mm |
+| Exposure / latency time shift of the trajectory | fine sweep −10…+20 ms | global optimum 0 ms; per-seq optima scattered −5…+5 ms | rejected |
+| One BA on the union of the tracks of three front-end runs (v2+v4+v5) | 4 seqs, σ_px 0.5 / 0.87 / 1.2; then all 20 in the ensemble | orientation better alone, position worse; as an ensemble member 0.1925° (1/10 better) | rejected (duplicated, correlated observations) |
+| Constant disparity bias (scale depends on scene depth) | per-seq scale vs mean 1/d | correlation +0.17 | rejected |
+| Global scale correction (ours is 0.3 % larger than the reference in 7/10 seqs) | leave-one-out | median factor: 1.892 → 1.872 mm (7/10); mean factor: 1.897 | not adopted: scatter between sequences (±5 ‰) larger than the effect |
+| **Keyframe spacing with the accelerometer** | 4 seqs, then all 20 | every 2nd frame: **1.892 → 1.863 mm** (seq10 5.11 → 4.82); every frame: seq10 5.42 | **adopted** |
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v5** = positions from `ba_acc_kf2` (`--keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02`) + orientation `ens_ori_D` | **1.863** | **0.1904** |
+
+## How much of the error is the reference's own? — three-cornered hat (atomic-clock metrology)
+With three trajectories R (reference), A (ours, hybrid_v5) and B (an independent-ish method), pairwise mean squared
+differences after rigid alignment give each one's own variance, e.g. σ_R² = (σ_AR² + σ_BR² − σ_AB²)/2.
+
+| B | σ_reference (calm seqs, RMS) | σ_ours (calm seqs, RMS) | A–R total |
+|---|---|---|---|
+| VO v4 (different detection grid) | 1.31 mm | 1.19 mm | 1.77 mm |
+| VO v5 | 1.40 mm | 1.09 mm | 1.77 mm |
+| BA on v4 tracks (too correlated with A, not reliable) | 1.69 mm | 0.54 mm | 1.77 mm |
+
+- In the calm sequences, **~1.3–1.4 mm RMS of the 1.77 mm difference is the reference's own error**, and ~1.1–1.2 mm is ours.
+  A perfect trajectory would still score ~1.2 mm (mean distance) on these sequences — the same floor for every team.
+  We are at 1.53 mm: at most ~0.3 mm of headroom there.
+- seq10 gives negative variances: in fast motion the methods (and probably the IMU-driven reference) are correlated,
+  so the formula does not apply. The remaining competition is in fast motion.
+
+## Physical gravity prior (`--g-norm 9.80`)
+- Accelerometer magnitude in quasi-static moments: **9.80 ± 0.02 m/s²** in all sequences (local g ≈ 9.807): the
+  accelerometer is well calibrated, and the BA's free |g| estimates (9.68–10.11) are only gravity/bias coupling.
+- Soft prior |g| = 9.80 (σ = 0.005, analytic gradient checked numerically): seq10 4.822 → 4.827, seq01 1.640 → 1.637,
+  seq04 1.947 → 1.942, seq08 2.339 → 2.336 mm → **neutral**; kept as an option, submission unchanged.
+
+## Quantum?
+Bundle adjustment is continuous nonlinear least squares with ~10⁴ unknowns; no current quantum algorithm (QAOA,
+VQE, annealing) offers an advantage there. Quantum computer vision does phrase robust fitting / rotation averaging as
+QUBO problems, but those parts are already solved well classically here (Huber loss, RANSAC). Outlook only.
+
+## Esteban's Task B tracks (`feat/esteban-task-b-fast-motion`, run on this machine as `out/esteban_runs/fast_b`)
+Same pose estimator (VO identical: 2.475 mm), new exported tracks (strict re-identification, KLT pyramid 4, coasting
+through blur). Passed through the current BA (`--keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02`):
+
+| seq | BA on v2 tracks | BA on fast_b tracks | **average of both** |
+|---|---|---|---|
+| seq01 | 1.640 | 1.531 | 1.559 |
+| seq02 | 1.848 | 1.795 | 1.817 |
+| seq03 | 0.962 | 0.950 | 0.952 |
+| seq04 | 1.947 | 1.553 | 1.576 |
+| seq05 | 1.054 | 1.106 | 1.052 |
+| seq06 | 1.114 | 1.077 | 1.090 |
+| seq07 | 1.112 | 1.126 | 1.117 |
+| seq08 | 2.339 | 2.292 | 2.311 |
+| seq09 | 1.794 | 1.796 | 1.795 |
+| seq10 | 4.822 | 5.315 | 4.920 |
+| **mean** | 1.863 | 1.854 | **1.819** (better than v2-BA in 7/10) |
+
+- fast_b helps the calm sequences (seq04 1.95 → 1.55) but, with the accelerometer BA, not fast seq10 (4.82 → 5.32);
+  averaging the two BAs (no fitted parameter) keeps most of both gains.
+- Orientation: adding the fast_b BA to the ensemble is worse (0.1926°, 2/10) → orientation stays `ens_ori_D`.
+- Test-set safety: the two BAs agree to 0.1–0.2 mm on calm test sequences; seq15 1.3 mm and seq19 1.7 mm (same level as
+  seq04/seq10 in training), no divergence.
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v6** = positions = mean of `ba_acc_kf2` and `ba_fastb_kf2acc` (`ensemble.py`) + orientation `ens_ori_D` | **1.819** | **0.1904** |
+>>>>>>> origin/feat/ba-backend
