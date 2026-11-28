@@ -12,7 +12,10 @@ Mean error over seq01–10 (`python code/evaluate.py out/<method>`). Lower is be
 | ba_kf3_h3 | Claude | as above, Huber 3σ | 2.391 | 0.2420 |
 | hybrid_v1 | Claude | positions from ba_kf3_all + orientations from esteban_v2 (metric scores them independently) | 2.345 | 0.2145 |
 | ba_kf3_g0.01 | Claude | keyframe BA **+ gyro terms** (σ = 0.01° per frame, composed between keyframes; time offset estimated from the VO per sequence) | 1.980 | 0.2128 |
-| **hybrid_v2** | Claude | **positions from ba_kf3_g0.01 + orientation = 50/50 geodesic average of esteban_v2 and ba_kf3_g0.01** | **1.980** | **0.2004** |
+| hybrid_v2 | Claude | positions from ba_kf3_g0.01 + orientation = 50/50 geodesic average of esteban_v2 and ba_kf3_g0.01 | 1.980 | 0.2004 |
+| esteban_v4 / v5 | Claude | front-end variants: v4 grid 7×10 + track_cell_quota 14; v5 corner/track min distance 6/7 + local_map_keyframes 3 | 2.664 / 2.643 | 0.2212 / 0.1999 |
+| ba_v4_g0.01 / ba_v5_g0.01 | Claude | BA + gyro on the variants | 2.048 / 2.348 | 0.2059 / 0.2181 |
+| **hybrid_v3** | Claude | **positions from ba_kf3_g0.01; orientation = chordal mean of esteban_v2, esteban_v5, ba_kf3_g0.01, ba_v4_g0.01 (`ensemble.py`), better than hybrid_v2 in 8/10 seqs** | **1.980** | **0.1904** |
 
 ## Experiments (seq01–10 unless noted)
 
@@ -33,6 +36,8 @@ Mean error over seq01–10 (`python code/evaluate.py out/<method>`). Lower is be
 | Positions: average of VO and BA+gyro | 2.043 vs 1.980 mm | BA only |
 | Merging tracks of the same physical point (3D + SIFT + reprojection check) | neutral with strict checks, harmful without | not used |
 | Second identical front-end run | byte-identical (deterministic) | ensembles need different settings |
+| Position ensembles (BA v2+v4, +v5) | 1.977 / 2.060 vs 1.980 mm | keep BA v2 positions |
+| Orientation ensembles of VO/BA runs | best 0.1881 (2 runs, 6/10 seqs better), chosen 0.1904 (4 runs, 8/10 seqs better), all 6 runs 0.1931 | use the 4-run mean (most consistent) |
 | Gyro + VO orientation fusion (cross-validated λ) | 0.2145 → 0.2145° (leave-one-out) | no gain |
 | Motion-prior smoothing of positions (cross-validated λ) | 2.475 → 2.470 mm | no gain (errors are drift, not jitter) |
 | Camera–IMU time offset from VO vs from reference | agree within ~1–6 ms | usable on seq11–20 |
