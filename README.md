@@ -169,7 +169,7 @@ For submission, use full runs of `seq11`–`seq20`. Rename each sequence's
 files at the root of `submission_task1_<team_name>.zip`. The presentation goes
 in a separate `pitch_task1_<team_name>.zip`.
 
-## Current best submission (hybrid_v3): how to reproduce
+## Current best submission (hybrid_v4): how to reproduce
 ```
 python vo_challenge/benchmark.py --data-dir <data> --output-root out/esteban_runs --run-name v2 --first 1 --last 20
 python vo_challenge/benchmark.py ... --run-name v4 --set grid_rows=7 --set grid_columns=10 --set track_cell_quota=14
@@ -178,6 +178,7 @@ python vo_challenge/benchmark.py ... --run-name v5 --set corner_min_distance=6 -
 python code/run_ba_tracks.py out/esteban_runs/v2 ba_kf3_g0.01 --keyframe-every 3 --sigma-gyro-deg 0.01 --seqs seq01 ... seq20
 python code/run_ba_tracks.py out/esteban_runs/v4 ba_v4_g0.01  --keyframe-every 3 --sigma-gyro-deg 0.01 --seqs seq01 ... seq20
 python code/ensemble.py ens_ori_D esteban_v2 esteban_v5 ba_kf3_g0.01 ba_v4_g0.01
-python code/combine.py ba_kf3_g0.01 ens_ori_D hybrid_v3
-python code/make_submission.py out/hybrid_v3 <team_name>
+python code/run_ba_tracks.py out/esteban_runs/v2 ba_acc_all_0.02 --keyframe-every 3 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02 --seqs seq01 ... seq20
+python code/combine.py ba_acc_all_0.02 ens_ori_D hybrid_v4
+python code/make_submission.py out/hybrid_v4 TumTumSahur
 ```

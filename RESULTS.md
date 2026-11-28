@@ -74,3 +74,21 @@ preintegrated IMU. The leftover position residual measures how precisely the IMU
 - Lever arm (IMU 3.5 cm from the left camera): small but real gain (0.807 → 0.788 mm) → on.
 - Estimated |g| per sequence 9.65–10.02 m/s² (gravity and accelerometer bias are only weakly separable over 20 s) → in A2, estimate g as a free 3-vector or fix |g| and estimate the bias.
 - Bias Jacobians checked against finite differences (max error ~1e-8). Audited twice with Astra (Codex); remaining note: lever arm uses the raw gyro (effect ~6e-5 m/s², negligible).
+
+## A2 – Accelerometer terms in the bundle adjustment — `code/bundle_adjust.py` (`--accel`)
+New unknowns: velocity per keyframe, gravity vector, accelerometer bias (prior σ = 0.3 m/s²). Residuals r_v, r_p from
+`imu_preint.preintegrate`, whitened with the preintegration covariance; analytic Jacobians checked against finite
+differences (relative error < 1e-7). Points are still eliminated by the Schur complement; the IMU unknowns join the
+dense pose block.
+
+| Test | Result |
+|---|---|
+| Synthetic seq01 (true IMU + noise at the real covariance) | 0.190 → 0.163 mm, 0.0073 → 0.0062° |
+| Real seq10, σ_a sweep 0.005 / 0.01 / 0.02 / 0.038 / 0.08 | 5.84 / 5.31 / **5.11** / 5.24 / 5.61 mm (gyro only: 5.90) |
+| seq01–10, σ_a = 0.038 (χ² estimate) | 1.910 mm / 0.2143° |
+| **seq01–10, σ_a = 0.02** | **1.892 mm** / 0.2159° — better than gyro-only (1.980) in 9/10 seqs |
+| Estimated |g| (train / test) | 9.83–9.91 / 9.68–10.11 m/s² |
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v4** = positions from `ba_acc_all_0.02` + orientation `ens_ori_D` | **1.892** | **0.1904** |

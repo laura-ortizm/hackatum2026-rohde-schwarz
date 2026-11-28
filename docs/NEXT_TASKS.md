@@ -12,7 +12,7 @@ Shared context for every task below.
 
 ---
 
-## Task A — Accelerometer in the bundle adjustment (A1: Carles, A2: Varvara)
+## Task A — Accelerometer in the bundle adjustment (A1: Carles, A2: Varvara) — ✅ DONE (hybrid_v4: 1.892 mm), see RESULTS.md
 
 **Why.** The BA already uses the gyro (rotation between frames), which gave the biggest gain on seq10 (9.4 → 5.9 mm). The accelerometer is still unused. In fast or blurred segments the camera is weak; the accelerometer constrains **velocity and position** between keyframes, exactly where we lose accuracy.
 
