@@ -185,3 +185,7 @@ python code/ensemble.py ens_pos_v2fb ba_acc_kf2 ba_fastb_kf2acc
 python code/combine.py ens_pos_v2fb ens_ori_D hybrid_v6
 python code/make_submission.py out/hybrid_v6 TumTumSahur
 ```
+
+## Independent stereo-inertial SLAM
+
+See the [Task C runbook](docs/ORB_SLAM3.md) for the pinned ORB-SLAM3 build, repeated runs, and ensemble comparison.

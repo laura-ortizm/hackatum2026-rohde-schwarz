@@ -163,3 +163,16 @@ through blur). Passed through the current BA (`--keyframe-every 2 --sigma-gyro-d
 | Version | Pos (mm) | Ori (°) |
 |---|---|---|
 | **hybrid_v6** = positions = mean of `ba_acc_kf2` and `ba_fastb_kf2acc` (`ensemble.py`) + orientation `ens_ori_D` | **1.819** | **0.1904** |
+
+## Task C · ORB-SLAM3 stereo-inertial integration
+
+| Check | Observed result |
+|---|---|
+| seq01 team VO input | 601 poses, 600 tracked steps, zero failed steps |
+| seq01 EuRoC export | 601 grayscale 960×600 PNGs per camera, exact ns matches, calibrated 0.04996 m baseline, 235 MiB on disk |
+| seq01 IMU synchronization | VO-derived td **+2.75 ms** subtracted from 3,812 measured IMU timestamps. Start margin 383.336 ms. One terminal held sample extended coverage by 4.025001 ms. |
+| Automated checks | 6 Task C tests and 14 existing VO tests passed. Task C includes a simulated subprocess test for the runner and resume. |
+| ORB-SLAM3 execution | **0/60** actual stereo-inertial runs. Native preflight stopped at missing CMake. Eigen and OpenCV development packages and Pangolin were also absent. The VM had about 1.1 GiB free before the export, and sudo requires a password. |
+| Independent and ensemble benchmarks | Pending a working native build, 20 canonical trajectories, and the hybrid_v6 comparison inputs. |
+
+Reproduction, completion checks, and output locations are documented in [Task C](docs/ORB_SLAM3.md).

@@ -25,7 +25,34 @@ EXPORT_DIR = os.path.join(PROJECT_DIR, "export")
 
 
 def ms_to_ns(t_ms):
-    return np.round(np.asarray(t_ms) * 1e6).astype(np.int64)
+    t_ms = np.asarray(t_ms, dtype=float)
+    if not np.isfinite(t_ms).all():
+        raise ValueError("timestamps must be finite")
+    return np.round(t_ms * 1e6).astype(np.int64)
+
+
+def corrected_imu_ns(raw_ms, camera_ns, td_ms):
+    """Convert raw IMU times to the camera clock exactly once."""
+    imu_ns = ms_to_ns(np.asarray(raw_ms) - td_ms)
+    for name, times in (("camera", camera_ns), ("IMU", imu_ns)):
+        if len(times) < 2 or np.any(np.diff(times) <= 0):
+            raise ValueError(f"{name} timestamps must be strictly increasing")
+    # The EuRoC example searches for a sample after each image without a bounds check.
+    if imu_ns[0] >= camera_ns[0] or camera_ns[-1] - imu_ns[-1] >= 5_000_000:
+        raise ValueError(
+            f"td={td_ms:g} ms leaves insufficient IMU coverage "
+            f"(start margin {(camera_ns[0] - imu_ns[0]) / 1e6:.3f} ms, "
+            f"end margin {(imu_ns[-1] - camera_ns[-1]) / 1e6:.3f} ms)"
+        )
+    return imu_ns
+
+
+def cover_imu_endpoint(camera_ns, imu_ns, acc, gyr):
+    """Supply the example's required post-frame sample for a sub-period gap."""
+    if imu_ns[-1] > camera_ns[-1]:
+        return imu_ns, acc, gyr
+    return (np.append(imu_ns, camera_ns[-1] + 1),
+            np.concatenate((acc, acc[-1:])), np.concatenate((gyr, gyr[-1:])))
 
 
 def export_video(path, out_dir, t_ns, color):
@@ -43,7 +70,9 @@ def export_video(path, out_dir, t_ns, color):
             if not color:
                 img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             name = f"{t_ns[n]}.png"
-            cv2.imwrite(os.path.join(out_dir, "data", name), img, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if not cv2.imwrite(os.path.join(out_dir, "data", name), img,
+                               [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                raise OSError(f"could not write {out_dir}/data/{name}")
             f.write(f"{t_ns[n]},{name}\n")
             n += 1
     if n != len(t_ns):
@@ -51,7 +80,8 @@ def export_video(path, out_dir, t_ns, color):
     return n
 
 
-def orbslam3_yaml(calib):
+def orbslam3_yaml(calib, features=1500, noise_gyro=1.7e-3, noise_acc=2.0e-2,
+                  gyro_walk=1.9e-5, acc_walk=3.0e-3):
     K, b = calib["K"], calib["baseline"]
     T_b_c = np.linalg.inv(calib["T_cam_imu"])  # pose of left camera in IMU (body) frame
     mat = ", ".join(f"{v:.9f}" for v in T_b_c.flatten())
@@ -78,13 +108,13 @@ IMU.T_b_c1: !!opencv-matrix
   data: [{mat}]
 IMU.InsertKFsWhenLost: 0
 # Noise values are generic guesses - tune them.
-IMU.NoiseGyro: 1.7e-3
-IMU.NoiseAcc: 2.0e-2
-IMU.GyroWalk: 1.9e-5
-IMU.AccWalk: 3.0e-3
+IMU.NoiseGyro: {noise_gyro:.9e}
+IMU.NoiseAcc: {noise_acc:.9e}
+IMU.GyroWalk: {gyro_walk:.9e}
+IMU.AccWalk: {acc_walk:.9e}
 IMU.Frequency: 200.0
 
-ORBextractor.nFeatures: 1500
+ORBextractor.nFeatures: {features}
 ORBextractor.scaleFactor: 1.2
 ORBextractor.nLevels: 8
 ORBextractor.iniThFAST: 20
@@ -107,26 +137,41 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("seq")
     ap.add_argument("--color", action="store_true")
+    ap.add_argument("--export-dir", default=EXPORT_DIR)
+    ap.add_argument("--td-ms", type=float, help="Subtract this offset from raw IMU timestamps")
     args = ap.parse_args()
 
-    out = os.path.join(EXPORT_DIR, args.seq)
-    t_ns = ms_to_ns(load_timestamps(args.seq))
-    for cam, video in (("cam0", "left.mp4"), ("cam1", "right.mp4")):
-        n = export_video(os.path.join(seq_dir(args.seq), video), os.path.join(out, "mav0", cam), t_ns, args.color)
-        print(f"{args.seq} {cam}: {n} frames")
+    export_sequence(args.seq, os.path.join(args.export_dir, args.seq), args.td_ms, args.color)
 
-    t, acc, gyr = load_imu(args.seq)
+
+def export_sequence(seq, out, td_ms=None, color=False, **settings):
+    t_ns = ms_to_ns(load_timestamps(seq))
+    t, acc, gyr = load_imu(seq)
+    # Keep uncorrected exports available to the other, vision-only tools.
+    imu_ns = ms_to_ns(t) if td_ms is None else corrected_imu_ns(t, t_ns, td_ms)
+    endpoint_hold_ns = 0
+    if td_ms is not None:
+        print(f"{seq}: subtracting IMU offset td={td_ms:.3f} ms")
+        if imu_ns[-1] <= t_ns[-1]:
+            endpoint_hold_ns = int(t_ns[-1] + 1 - imu_ns[-1])
+            print(f"{seq}: extending final IMU measurement by {endpoint_hold_ns / 1e6:.6f} ms")
+            imu_ns, acc, gyr = cover_imu_endpoint(t_ns, imu_ns, acc, gyr)
+    for cam, video in (("cam0", "left.mp4"), ("cam1", "right.mp4")):
+        n = export_video(os.path.join(seq_dir(seq), video), os.path.join(out, "mav0", cam), t_ns, color)
+        print(f"{seq} {cam}: {n} frames")
+
     os.makedirs(os.path.join(out, "mav0", "imu0"), exist_ok=True)
     with open(os.path.join(out, "mav0", "imu0", "data.csv"), "w", newline="\n") as f:
         f.write("#timestamp [ns],w_RS_S_x [rad s^-1],w_RS_S_y [rad s^-1],w_RS_S_z [rad s^-1],"
                 "a_RS_S_x [m s^-2],a_RS_S_y [m s^-2],a_RS_S_z [m s^-2]\n")
-        for ti, w, a in zip(ms_to_ns(t), gyr, acc):
+        for ti, w, a in zip(imu_ns, gyr, acc):
             f.write(f"{ti},{w[0]:.9f},{w[1]:.9f},{w[2]:.9f},{a[0]:.6f},{a[1]:.6f},{a[2]:.6f}\n")
 
     np.savetxt(os.path.join(out, "times.txt"), t_ns, fmt="%d")
     with open(os.path.join(out, "orbslam3_stereo.yaml"), "w", newline="\n") as f:
-        f.write(orbslam3_yaml(load_calib(args.seq)))
+        f.write(orbslam3_yaml(load_calib(seq), **settings))
     print("wrote", out)
+    return endpoint_hold_ns
 
 
 if __name__ == "__main__":
