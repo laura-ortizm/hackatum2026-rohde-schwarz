@@ -470,11 +470,11 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
             g0 = gravity_init(imu["seq"], t[kf], T_init[kf, :3, :3], imu["td_ms"])
         tk = t[kf] * 1e-3
         V0 = np.gradient(T_init[kf, :3, 3], tk, axis=0)           # finite-difference velocities
+        if imu.get("g_norm") is not None:            # start the optimiser at the known magnitude
+            g0 = g0 / np.linalg.norm(g0) * imu["g_norm"]
         ext0 = np.r_[V0.ravel(), g0, np.zeros(3)]
         kw.update(imu_pre=pre, sigma_ba=imu.get("sigma_ba", 0.3), g_norm=imu.get("g_norm"),
                   sigma_gnorm=imu.get("sigma_gnorm", 0.005))
-        if imu.get("g_norm") is not None:
-            g0 = g0 / np.linalg.norm(g0) * imu["g_norm"]
         info["imu_intervals_ok"] = int(sum(p_["ok"] for p_ in pre))
     ba = StereoBA(K, b, t[kf], obs_ba, **kw)
     T_kf, X, hist = ba.solve(T_init[kf], X0, ext0, max_iter=max_iter, verbose=verbose)
