@@ -46,6 +46,8 @@ class StereoVOConfig:
     min_inliers: int = 20
     min_inlier_ratio: float = 0.45
     stereo_refinement: bool = True
+    # Turns the Levenberg–Marquardt stereo polish on or off (benchmark.py / main.py --set).
+    use_stereo_lm_refine: bool = True
     refinement_iterations: int = 10
     refinement_huber_px: float = 1.0
     refinement_right_max_shift_px: float = 2.0

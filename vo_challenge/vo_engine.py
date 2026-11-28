@@ -589,7 +589,7 @@ class StereoVO:
         inliers = self.estimate_motion(points, tracks.pixels, step)
         if not step.trust_vo:
             return step, None
-        if self.config.stereo_refinement:
+        if self.config.stereo_refinement and self.config.use_stereo_lm_refine:
             subset = tracks.subset(inliers)
             kept = self._refine_with_stereo(subset, left, right, step)
             # Refined depths only seed the next solve; each keyframe keeps its measured disparity.
