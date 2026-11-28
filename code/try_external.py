@@ -22,7 +22,7 @@ import numpy as np
 from common import OUT_DIR, TEST_SEQS, TRAIN_SEQS, load_reference
 from evaluate import match_to_reference, orientation_error, parse_traj_file, position_error
 
-POS_BASE = "ba_acc_kf2"
+POS_BASE = "ens_pos_v2fb"
 ORI_MEMBERS = ["esteban_v2", "esteban_v5", "ba_kf3_g0.01", "ba_v4_g0.01"]
 ORI_BASE = "ens_ori_D"
 HERE = os.path.dirname(os.path.abspath(__file__))

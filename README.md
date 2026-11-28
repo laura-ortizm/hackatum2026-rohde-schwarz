@@ -169,7 +169,7 @@ For submission, use full runs of `seq11`–`seq20`. Rename each sequence's
 files at the root of `submission_task1_<team_name>.zip`. The presentation goes
 in a separate `pitch_task1_<team_name>.zip`.
 
-## Current best submission (hybrid_v5): how to reproduce
+## Current best submission (hybrid_v6): how to reproduce
 ```
 python vo_challenge/benchmark.py --data-dir <data> --output-root out/esteban_runs --run-name v2 --first 1 --last 20
 python vo_challenge/benchmark.py ... --run-name v4 --set grid_rows=7 --set grid_columns=10 --set track_cell_quota=14
@@ -179,6 +179,9 @@ python code/run_ba_tracks.py out/esteban_runs/v2 ba_kf3_g0.01 --keyframe-every 3
 python code/run_ba_tracks.py out/esteban_runs/v4 ba_v4_g0.01  --keyframe-every 3 --sigma-gyro-deg 0.01 --seqs seq01 ... seq20
 python code/ensemble.py ens_ori_D esteban_v2 esteban_v5 ba_kf3_g0.01 ba_v4_g0.01
 python code/run_ba_tracks.py out/esteban_runs/v2 ba_acc_kf2 --keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02 --seqs seq01 ... seq20
-python code/combine.py ba_acc_kf2 ens_ori_D hybrid_v5
-python code/make_submission.py out/hybrid_v5 TumTumSahur
+# Esteban's Task B tracks: run vo_challenge/benchmark.py from branch feat/esteban-task-b-fast-motion with --run-name fast_b
+python code/run_ba_tracks.py out/esteban_runs/fast_b ba_fastb_kf2acc --keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02 --seqs seq01 ... seq20
+python code/ensemble.py ens_pos_v2fb ba_acc_kf2 ba_fastb_kf2acc
+python code/combine.py ens_pos_v2fb ens_ori_D hybrid_v6
+python code/make_submission.py out/hybrid_v6 TumTumSahur
 ```

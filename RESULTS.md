@@ -135,3 +135,31 @@ differences after rigid alignment give each one's own variance, e.g. σ_R² = (�
 Bundle adjustment is continuous nonlinear least squares with ~10⁴ unknowns; no current quantum algorithm (QAOA,
 VQE, annealing) offers an advantage there. Quantum computer vision does phrase robust fitting / rotation averaging as
 QUBO problems, but those parts are already solved well classically here (Huber loss, RANSAC). Outlook only.
+
+## Esteban's Task B tracks (`feat/esteban-task-b-fast-motion`, run on this machine as `out/esteban_runs/fast_b`)
+Same pose estimator (VO identical: 2.475 mm), new exported tracks (strict re-identification, KLT pyramid 4, coasting
+through blur). Passed through the current BA (`--keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02`):
+
+| seq | BA on v2 tracks | BA on fast_b tracks | **average of both** |
+|---|---|---|---|
+| seq01 | 1.640 | 1.531 | 1.559 |
+| seq02 | 1.848 | 1.795 | 1.817 |
+| seq03 | 0.962 | 0.950 | 0.952 |
+| seq04 | 1.947 | 1.553 | 1.576 |
+| seq05 | 1.054 | 1.106 | 1.052 |
+| seq06 | 1.114 | 1.077 | 1.090 |
+| seq07 | 1.112 | 1.126 | 1.117 |
+| seq08 | 2.339 | 2.292 | 2.311 |
+| seq09 | 1.794 | 1.796 | 1.795 |
+| seq10 | 4.822 | 5.315 | 4.920 |
+| **mean** | 1.863 | 1.854 | **1.819** (better than v2-BA in 7/10) |
+
+- fast_b helps the calm sequences (seq04 1.95 → 1.55) but, with the accelerometer BA, not fast seq10 (4.82 → 5.32);
+  averaging the two BAs (no fitted parameter) keeps most of both gains.
+- Orientation: adding the fast_b BA to the ensemble is worse (0.1926°, 2/10) → orientation stays `ens_ori_D`.
+- Test-set safety: the two BAs agree to 0.1–0.2 mm on calm test sequences; seq15 1.3 mm and seq19 1.7 mm (same level as
+  seq04/seq10 in training), no divergence.
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| **hybrid_v6** = positions = mean of `ba_acc_kf2` and `ba_fastb_kf2acc` (`ensemble.py`) + orientation `ens_ori_D` | **1.819** | **0.1904** |
