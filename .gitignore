@@ -248,3 +248,16 @@ __pycache__/
 
 # IDE
 .vscode/
+
+# Local artifacts
+.DS_Store
+codigo_main.txt
+*.npz
+
+# Shared tools (code/): dataset and generated files
+/data/
+/out/
+/export/
+/submissions/
+/preview/
+*.zip

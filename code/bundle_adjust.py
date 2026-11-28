@@ -1,0 +1,436 @@
+"""GLOBAL STEREO BUNDLE ADJUSTMENT (+ optional gyro terms and motion prior).
+
+Levenberg-Marquardt with analytic Jacobians and Schur complement (points eliminated),
+robust Huber loss via iteratively reweighted least squares.
+
+Input: an .npz with the "track" interface (see synth_ba_data.py):
+    K, baseline, timestamps, poses_init (N,4,4 T_world_from_cam),
+    obs (M,5): frame_idx, point_id, u_left, v_left, u_right
+Optional: gyro_dR (N-1,3) relative rotations between consecutive frames measured by the gyro
+          (rotation vectors, camera frame).
+
+Cost (every residual whitened = divided by its std):
+    sum_obs  rho_huber( || (g(X_i, C_k) - p_obs) / sigma_px || )        stereo reprojection
+  + sum_k    || Log(dR_gyro^T R_k^T R_{k+1}) / sigma_gyro ||^2          gyro (optional)
+  + sum_k    || (t_{k+1} - 2 t_k + t_{k-1}) / (sigma_acc dt^2) ||^2      motion prior (optional)
+Pose update: R <- R Exp(dtheta), t <- t + dt. First pose fixed (gauge); calibration fixed (scale).
+
+Usage:
+    python bundle_adjust.py ../out/synthetic/seq01.npz --out-method synth_ba
+"""
+import argparse
+import os
+import time
+
+import numpy as np
+from scipy.linalg import cho_factor, cho_solve
+from scipy.sparse import csr_matrix
+from scipy.spatial.transform import Rotation as Rot
+
+from common import OUT_DIR, write_trajectory
+
+
+def skew(v):
+    z = np.zeros(v.shape[:-1])
+    return np.stack([np.stack([z, -v[..., 2], v[..., 1]], -1),
+                     np.stack([v[..., 2], z, -v[..., 0]], -1),
+                     np.stack([-v[..., 1], v[..., 0], z], -1)], -2)
+
+
+MIN_DISP = 0.5   # px; below this a stereo triangulation is meaningless
+MIN_Z = 0.05     # m; candidate solutions with points closer/behind the camera are rejected
+
+
+def init_points(obs, T, K, b):
+    """Each point = median of its valid per-observation stereo triangulations.
+    Returns (ids, X, ok) with ok=False for points without any valid stereo observation."""
+    d = obs[:, 2] - obs[:, 4]
+    valid = np.isfinite(d) & (d > MIN_DISP)
+    Z = np.where(valid, K[0, 0] * b / np.where(valid, d, 1.0), np.nan)
+    Xc = np.c_[(obs[:, 2] - K[0, 2]) * Z / K[0, 0], (obs[:, 3] - K[1, 2]) * Z / K[1, 1], Z]
+    f = obs[:, 0].astype(int)
+    Xw = np.einsum("mij,mj->mi", T[f, :3, :3], Xc) + T[f, :3, 3]
+    ids, inv = np.unique(obs[:, 1].astype(int), return_inverse=True)
+    X = np.zeros((len(ids), 3))
+    ok = np.zeros(len(ids), bool)
+    order = np.argsort(inv, kind="stable")
+    bounds = np.r_[0, np.cumsum(np.bincount(inv))]
+    for p in range(len(ids)):
+        sel = order[bounds[p]:bounds[p + 1]]
+        sel = sel[valid[sel]]
+        if len(sel):
+            X[p] = np.median(Xw[sel], axis=0)
+            ok[p] = True
+    return ids, X, ok
+
+
+class StereoBA:
+    def __init__(self, K, b, t_ms, obs, *, sigma_px=0.5, huber=1.0, gyro_dR=None, sigma_gyro_deg=None,
+                 sigma_acc=None, fixed=(0,)):
+        self.K, self.b = K, float(b)
+        self.t = np.asarray(t_ms) * 1e-3
+        self.N = len(t_ms)
+        self.obs = obs
+        self.f = obs[:, 0].astype(int)
+        self.has_right = np.isfinite(obs[:, 4])           # NaN u_right = monocular observation
+        self.obs_filled = np.where(np.isfinite(obs[:, 2:5]), obs[:, 2:5], 0.0)
+        self.point_ids, self.pid = np.unique(obs[:, 1].astype(int), return_inverse=True)
+        self.P = len(self.point_ids)
+        self.sigma_px, self.huber = sigma_px, huber
+        self.gyro = None
+        if gyro_dR is not None and sigma_gyro_deg is not None:
+            self.gyro_ok = np.all(np.isfinite(gyro_dR), axis=1)        # NaN row = no IMU coverage
+            self.gyro = Rot.from_rotvec(np.where(self.gyro_ok[:, None], gyro_dR, 0.0))
+            sg = np.deg2rad(np.asarray(sigma_gyro_deg, float))
+            self.sigma_gyro = np.broadcast_to(sg, (len(gyro_dR),)).copy()   # per-interval std
+        self.sigma_acc = sigma_acc
+        self.free = np.setdiff1d(np.arange(self.N), list(fixed))
+        # observations grouped by point (for the Schur complement)
+        self.order = np.argsort(self.pid, kind="stable")
+        self.bounds = np.r_[0, np.cumsum(np.bincount(self.pid, minlength=self.P))]
+
+    # ------------------------------------------------------------------ residuals
+    def _reproj(self, Rm, t, X, jac):
+        Rk = Rm[self.f]
+        Xc = np.einsum("mji,mj->mi", Rk, X[self.pid] - t[self.f])
+        x, y, z = Xc[:, 0], Xc[:, 1], Xc[:, 2]
+        K, b, s = self.K, self.b, self.sigma_px
+        pred = np.c_[K[0, 0] * x / z + K[0, 2], K[1, 1] * y / z + K[1, 2], K[0, 0] * (x - b) / z + K[0, 2]]
+        r = (pred - self.obs_filled) / s
+        r[~self.has_right, 2] = 0.0
+        if not jac:
+            return r, z
+        Jp = np.zeros((len(x), 3, 3))
+        Jp[:, 0, 0] = K[0, 0] / z; Jp[:, 0, 2] = -K[0, 0] * x / z**2
+        Jp[:, 1, 1] = K[1, 1] / z; Jp[:, 1, 2] = -K[1, 1] * y / z**2
+        Jp[:, 2, 0] = K[0, 0] / z; Jp[:, 2, 2] = -K[0, 0] * (x - b) / z**2
+        Jp /= s
+        Jp[~self.has_right, 2, :] = 0.0
+        RkT = np.transpose(Rk, (0, 2, 1))
+        J_pose = np.concatenate([Jp @ skew(Xc), -Jp @ RkT], axis=2)  # (M,3,6) wrt (dtheta, dt)
+        J_pt = Jp @ RkT                                               # (M,3,3)
+        return r, z, J_pose, J_pt
+
+    def _weights(self, r):
+        n = np.linalg.norm(r, axis=1)
+        w = np.ones_like(n)
+        big = n > self.huber
+        w[big] = self.huber / n[big]
+        return w, n
+
+    def cost(self, Rm, t, X):
+        """Robust cost; +inf if any observed point is behind/too close to its camera or non-finite."""
+        r, z = self._reproj(Rm, t, X, jac=False)
+        if not (np.all(np.isfinite(r)) and np.all(z > MIN_Z)):
+            return np.inf
+        _, n = self._weights(r)
+        c = np.where(n <= self.huber, n**2, 2 * self.huber * n - self.huber**2).sum()
+        if self.gyro is not None:
+            e = self._gyro_res(Rm)
+            c += np.sum(e**2)
+        if self.sigma_acc is not None:
+            c += np.sum(self._acc_res(t) ** 2)
+        return 0.5 * c
+
+    def _gyro_res(self, Rm):
+        Rk = Rot.from_matrix(Rm[:-1]); Rk1 = Rot.from_matrix(Rm[1:])
+        e = (self.gyro.inv() * Rk.inv() * Rk1).as_rotvec() / self.sigma_gyro[:, None]
+        e[~self.gyro_ok] = 0.0
+        return e
+
+    def _acc_coeffs(self):
+        """Coefficients (c_prev, c_cur, c_next) of the physical acceleration for unequal steps:
+        a_k = ((t_{k+1}-t_k)/h1 - (t_k-t_{k-1})/h0) / hm, hm = (h0+h1)/2."""
+        h = np.diff(self.t); h0, h1 = h[:-1], h[1:]; hm = 0.5 * (h0 + h1)
+        return np.c_[1 / (h0 * hm), -(1 / h0 + 1 / h1) / hm, 1 / (h1 * hm)] / self.sigma_acc
+
+    def _acc_res(self, t):
+        c = self._acc_coeffs()
+        return c[:, :1] * t[:-2] + c[:, 1:2] * t[1:-1] + c[:, 2:] * t[2:]
+
+    # ------------------------------------------------------------------ one LM step
+    def _normal_equations(self, Rm, t, X):
+        N, P = self.N, self.P
+        r, z, Jc, Jl = self._reproj(Rm, t, X, jac=True)
+        w, _ = self._weights(r)
+        wJc = Jc * w[:, None, None]
+        Hcc = np.zeros((N, 6, 6)); np.add.at(Hcc, self.f, np.einsum("mri,mrj->mij", wJc, Jc))
+        gc = np.zeros((N, 6)); np.add.at(gc, self.f, np.einsum("mri,mr->mi", wJc, r))
+        Hll = np.zeros((P, 3, 3)); np.add.at(Hll, self.pid, np.einsum("mri,mrj->mij", Jl * w[:, None, None], Jl))
+        gl = np.zeros((P, 3)); np.add.at(gl, self.pid, np.einsum("mri,mr->mi", Jl * w[:, None, None], r))
+        Hcl = np.einsum("mri,mrj->mij", wJc, Jl)  # (M,6,3)
+
+        H = np.zeros((6 * N, 6 * N))
+        for k in range(N):
+            H[6 * k:6 * k + 6, 6 * k:6 * k + 6] += Hcc[k]
+        g = gc.ravel().copy()
+
+        if self.gyro is not None:  # e = Log(G^T R_k^T R_k1); de/dth_k1 ~ I, de/dth_k ~ -R_k1^T R_k
+            e = self._gyro_res(Rm)
+            for k in range(N - 1):
+                if not self.gyro_ok[k]:
+                    continue
+                A = -(Rm[k + 1].T @ Rm[k]) / self.sigma_gyro[k]
+                B = np.eye(3) / self.sigma_gyro[k]
+                ik, ik1 = 6 * k, 6 * (k + 1)
+                H[ik:ik + 3, ik:ik + 3] += A.T @ A; H[ik1:ik1 + 3, ik1:ik1 + 3] += B.T @ B
+                H[ik:ik + 3, ik1:ik1 + 3] += A.T @ B; H[ik1:ik1 + 3, ik:ik + 3] += B.T @ A
+                g[ik:ik + 3] += A.T @ e[k]; g[ik1:ik1 + 3] += B.T @ e[k]
+        if self.sigma_acc is not None:
+            a = self._acc_res(t)
+            C = self._acc_coeffs()
+            for k in range(N - 2):
+                c = C[k]
+                idx = [6 * (k + j) + 3 for j in range(3)]
+                for i1 in range(3):
+                    g[idx[i1]:idx[i1] + 3] += c[i1] * a[k]
+                    for i2 in range(3):
+                        H[idx[i1]:idx[i1] + 3, idx[i2]:idx[i2] + 3] += c[i1] * c[i2] * np.eye(3)
+        return H, g, Hll, gl, Hcl
+
+    def _sparse_E(self, blocks):
+        """(M,6,3) per-observation blocks -> sparse (6N, 3P) matrix."""
+        if not hasattr(self, "_E_rc"):
+            M = len(self.f)
+            rows = (6 * self.f[:, None, None] + np.arange(6)[None, :, None]).repeat(3, 2)
+            cols = (3 * self.pid[:, None, None] + np.arange(3)[None, None, :]).repeat(6, 1)
+            self._E_rc = (rows.ravel(), cols.ravel())
+        return csr_matrix((blocks.ravel(), self._E_rc), shape=(6 * self.N, 3 * self.P))
+
+    def solve(self, T_init, X0, max_iter=30, mu=1e-3, tol=1e-8, verbose=False):
+        Rm = T_init[:, :3, :3].copy(); t = T_init[:, :3, 3].copy(); X = X0.copy()
+        cost = self.cost(Rm, t, X)
+        if not np.isfinite(cost):
+            raise ValueError("initial solution has points behind the camera or non-finite residuals")
+        free_idx = (6 * self.free[:, None] + np.arange(6)).ravel()
+        hist = [cost]
+        stop = False
+        for it in range(max_iter):
+            H, g, Hll, gl, Hcl = self._normal_equations(Rm, t, X)
+            # scale-aware LM damping: mu * max(diag, floor) so unconstrained variables stay solvable
+            dH = np.diag(H).copy(); fl = 1e-6 * max(dH.max(), 1.0)
+            dL = Hll[:, [0, 1, 2], [0, 1, 2]]; flL = 1e-6 * max(dL.max(), 1.0)
+            for _retry in range(25):
+                Hd = H.copy(); Hd[np.diag_indices_from(Hd)] += mu * np.maximum(dH, fl)
+                Hll_d = Hll.copy()
+                Hll_d[:, [0, 1, 2], [0, 1, 2]] += mu * np.maximum(dL, flL) + 1e-9 * flL
+                try:
+                    Hll_inv = np.linalg.inv(Hll_d)
+                except np.linalg.LinAlgError:
+                    mu *= 10; continue
+                # Schur complement: S = Hcc - sum Hcl Hll^-1 Hcl^T ; rhs = g_c - sum Hcl Hll^-1 g_l
+                B = np.einsum("mij,mjk->mik", Hcl, Hll_inv[self.pid])          # (M,6,3)
+                rhs = g.copy()
+                np.add.at(rhs.reshape(-1, 6), self.f, -np.einsum("mij,mj->mi", B, gl[self.pid]))
+                # S = Hd - E Hll^-1 E^T with E (6N x 3P) sparse: one 6x3 block per observation
+                S = Hd - (self._sparse_E(B) @ self._sparse_E(Hcl).T).toarray()
+                Sf = S[np.ix_(free_idx, free_idx)]
+                try:
+                    dx = np.zeros(6 * self.N)
+                    dx[free_idx] = cho_solve(cho_factor(Sf), -rhs[free_idx])
+                except np.linalg.LinAlgError:
+                    mu *= 10; continue
+                dxc = dx.reshape(-1, 6)
+                # back-substitute points: dl = Hll^-1 (-g_l - sum Hcl^T dc)
+                tmp = -gl.copy()
+                np.add.at(tmp, self.pid, -np.einsum("mji,mj->mi", Hcl, dxc[self.f]))
+                dl = np.einsum("pij,pj->pi", Hll_inv, tmp)
+                Rn = Rm @ Rot.from_rotvec(dxc[:, :3]).as_matrix()
+                tn = t + dxc[:, 3:]
+                Xn = X + dl
+                new = self.cost(Rn, tn, Xn)
+                if new < cost:
+                    Rm, t, X, cost = Rn, tn, Xn, new
+                    mu = max(mu / 3, 1e-9)
+                    break
+                mu *= 4
+                if mu > 1e8:
+                    stop = True
+                    break
+            else:
+                stop = True
+            hist.append(cost)
+            if verbose:
+                print(f"  iter {it:2d} cost {cost:.6e} mu {mu:.1e}")
+            if stop or cost == 0 or (hist[-2] - hist[-1]) / max(hist[-2], 1e-300) < tol:
+                break
+        T = np.tile(np.eye(4), (self.N, 1, 1)); T[:, :3, :3] = Rm; T[:, :3, 3] = t
+        return T, X, hist
+
+    def reprojection_errors(self, T, X):
+        r, z = self._reproj(T[:, :3, :3], T[:, :3, 3], X, jac=False)
+        return np.linalg.norm(r * self.sigma_px, axis=1), z
+
+
+def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15):
+    """Refine one pose with points fixed (iterative stereo PnP): LM + Huber IRLS, keeps the
+    last pose that lowered the robust cost; returns T0 unchanged if nothing improves."""
+    o = np.c_[np.zeros(len(X)), np.arange(len(X)), obs_uvu]
+    ba = StereoBA(K, b, [0.0], o, sigma_px=sigma_px, huber=huber, fixed=())
+    Rm = T0[None, :3, :3].copy(); t = T0[None, :3, 3].copy()
+    cost = ba.cost(Rm, t, X)
+    if not np.isfinite(cost):
+        return T0
+    mu = 1e-3
+    for _ in range(iters):
+        r, z, Jc, _ = ba._reproj(Rm, t, X, jac=True)
+        w, _ = ba._weights(r)
+        H = np.einsum("mri,mrj->ij", Jc * w[:, None, None], Jc)
+        g = np.einsum("mri,mr->i", Jc * w[:, None, None], r)
+        improved = False
+        for _retry in range(10):
+            try:
+                dx = np.linalg.solve(H + mu * np.diag(np.maximum(np.diag(H), 1e-9)), -g)
+            except np.linalg.LinAlgError:
+                mu *= 10; continue
+            Rn = Rm @ Rot.from_rotvec(dx[:3]).as_matrix()[None]; tn = t + dx[3:]
+            new = ba.cost(Rn, tn, X)
+            if new < cost:
+                Rm, t, cost, mu, improved = Rn, tn, new, mu / 3, True
+                break
+            mu *= 10
+        if not improved or np.linalg.norm(dx) < 1e-10:
+            break
+    T = np.eye(4); T[:3, :3] = Rm[0]; T[:3, 3] = t[0]
+    return T
+
+
+def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier_px=None,
+           gyro_dR=None, sigma_gyro_deg=None, sigma_acc=None, max_iter=30, verbose=False):
+    """BA on an npz-like dict. Returns T (N,4,4) for ALL frames and an info dict."""
+    K, b, t = d["K"], float(d["baseline"]), d["timestamps"]
+    T_init, obs = d["poses_init"], d["obs"]
+    N = len(T_init)
+    info = {}
+    t0 = time.time()
+
+    # basic sanity: finite left pixels; a right pixel only if its disparity is meaningful (else monocular)
+    obs = obs[np.all(np.isfinite(obs[:, :4]), axis=1)].copy()
+    bad_r = ~(np.isfinite(obs[:, 4]) & ((obs[:, 2] - obs[:, 4]) > MIN_DISP))
+    obs[bad_r, 4] = np.nan
+
+    def filter_tracks(o, min_frames):
+        """Keep points seen in >= min_frames distinct frames and with >= 1 valid stereo observation."""
+        while True:
+            if len(o) == 0:
+                return o
+            key = np.unique(o[:, :2].astype(int), axis=0)          # distinct (frame, point)
+            nfr = np.bincount(key[:, 1], minlength=int(o[:, 1].max()) + 1)
+            has_st = np.zeros_like(nfr, bool); has_st[o[np.isfinite(o[:, 4]), 1].astype(int)] = True
+            keep = (nfr[o[:, 1].astype(int)] >= min_frames) & has_st[o[:, 1].astype(int)]
+            if keep.all():
+                return o
+            o = o[keep]
+            if len(o) == 0:
+                return o
+
+    obs = filter_tracks(obs, max(min_track, 2))
+    if len(obs) == 0:
+        raise ValueError("no observations left after track filtering")
+
+    kf = np.arange(0, N, keyframe_every)
+    if kf[-1] != N - 1:
+        kf = np.r_[kf, N - 1]
+    is_kf = np.zeros(N, bool); is_kf[kf] = True
+    remap = -np.ones(N, int); remap[kf] = np.arange(len(kf))
+    obs_ba = obs[is_kf[obs[:, 0].astype(int)]].copy()
+    obs_ba[:, 0] = remap[obs_ba[:, 0].astype(int)]
+    obs_ba = filter_tracks(obs_ba, 2)
+    if len(obs_ba) == 0:
+        raise ValueError("no keyframe observations left after filtering")
+
+    use_gyro = gyro_dR is not None and sigma_gyro_deg is not None
+    use_acc = sigma_acc is not None and keyframe_every == 1
+    if sigma_acc is not None and keyframe_every > 1:
+        info["warning"] = "motion prior disabled with keyframe_every > 1"
+    gyro_kf, sg = None, None
+    if use_gyro:
+        # compose the per-frame gyro increments between consecutive keyframes; NaN if any gap is uncovered
+        rows = []
+        for a, c in zip(kf[:-1], kf[1:]):
+            seg = gyro_dR[a:c]
+            if not np.all(np.isfinite(seg)):
+                rows.append(np.full(3, np.nan)); continue
+            Rc = Rot.identity()
+            for v in seg:
+                Rc = Rc * Rot.from_rotvec(v)
+            rows.append(Rc.as_rotvec())
+        gyro_kf = np.array(rows)
+        sg = sigma_gyro_deg * np.sqrt(np.diff(kf))          # random-walk growth over each span
+    kw = dict(sigma_px=sigma_px, huber=huber, gyro_dR=gyro_kf, sigma_gyro_deg=sg,
+              sigma_acc=sigma_acc if use_acc else None)
+    nobs_kf = np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf))
+    info["frames_without_obs"] = int((nobs_kf == 0).sum())
+    # gauge: fix the best-observed keyframe (a poorly observed anchor drags the whole solution)
+    anchor = int(np.argmax(nobs_kf))
+    kw["fixed"] = (anchor,)
+    info["anchor_frame"] = int(kf[anchor])
+    ids, X0, ok = init_points(obs_ba, T_init[kf], K, b)
+    ba = StereoBA(K, b, t[kf], obs_ba, **kw)
+    T_kf, X, hist = ba.solve(T_init[kf], X0, max_iter=max_iter, verbose=verbose)
+    info["iters"] = len(hist) - 1
+
+    if outlier_px is not None:  # 6 <-> 7 loop: drop gross outliers and re-solve
+        err, z = ba.reprojection_errors(T_kf, X)
+        keep = (err < outlier_px) & (z > MIN_Z)
+        info["removed_obs"] = int((~keep).sum())
+        old = dict(zip(ba.point_ids, X))
+        obs_ba2 = filter_tracks(obs_ba[keep], 2)
+        if len(obs_ba2) > 0:  # otherwise keep the first-pass solution
+            obs_ba = obs_ba2
+            kw["fixed"] = (int(np.argmax(np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf)))),)
+            ba = StereoBA(K, b, t[kf], obs_ba, **kw)
+            X0 = np.array([old[p] for p in ba.point_ids])
+            T_kf, X, hist2 = ba.solve(T_kf, X0, max_iter=max_iter, verbose=verbose)
+            info["iters2"] = len(hist2) - 1
+            info["anchor_frame"] = int(kf[kw["fixed"][0]])
+            info["frames_without_obs"] = int((np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf)) == 0).sum())
+
+    err, _ = ba.reprojection_errors(T_kf, X)
+    info["reproj_median_px"] = float(np.median(err))
+    info["final_cost"] = float(ba.cost(T_kf[:, :3, :3], T_kf[:, :3, 3], X))
+    if ba.gyro is not None:
+        info["gyro_cost"] = float(0.5 * np.sum(ba._gyro_res(T_kf[:, :3, :3]) ** 2))
+    T = T_init.copy()
+    T[kf] = T_kf
+    if keyframe_every > 1:  # non-keyframes: motion-only refinement against the optimised points
+        pt = {p: i for i, p in enumerate(ba.point_ids)}
+        f_all = obs[:, 0].astype(int)
+        for k in np.where(~is_kf)[0]:
+            kprev = kf[kf < k].max()
+            T_guess = T[kprev] @ np.linalg.inv(T_init[kprev]) @ T_init[k]
+            o = obs[f_all == k]
+            sel = np.array([int(p) in pt for p in o[:, 1]], bool) if len(o) else np.zeros(0, bool)
+            if sel.sum() >= 6:
+                Xk = X[[pt[int(p)] for p in o[sel, 1]]]
+                T[k] = motion_only(K, b, T_guess, Xk, o[sel, 2:5], sigma_px, huber)
+            else:
+                T[k] = T_guess
+    info.update(seconds=round(time.time() - t0, 1), n_obs=len(obs_ba), n_points=ba.P)
+    return T, info
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("npz")
+    ap.add_argument("--out-method", default="ba")
+    ap.add_argument("--keyframe-every", type=int, default=1)
+    ap.add_argument("--min-track", type=int, default=2)
+    ap.add_argument("--sigma-px", type=float, default=0.5)
+    ap.add_argument("--huber", type=float, default=1.0, help="Huber threshold in sigma units")
+    ap.add_argument("--outlier-px", type=float, default=None)
+    ap.add_argument("--max-iter", type=int, default=30)
+    args = ap.parse_args()
+
+    d = dict(np.load(args.npz))
+    seq = os.path.splitext(os.path.basename(args.npz))[0]
+    T, info = run_ba(d, keyframe_every=args.keyframe_every, min_track=args.min_track, sigma_px=args.sigma_px,
+                     huber=args.huber, outlier_px=args.outlier_px, max_iter=args.max_iter, verbose=True)
+    out = os.path.join(OUT_DIR, args.out_method, f"{seq}.txt")
+    write_trajectory(out, d["timestamps"], T[:, :3, 3], Rot.from_matrix(T[:, :3, :3]).as_quat())
+    print(info)
+    print("wrote", out)
+
+
+if __name__ == "__main__":
+    main()

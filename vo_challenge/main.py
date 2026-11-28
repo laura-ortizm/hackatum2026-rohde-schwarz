@@ -15,6 +15,7 @@ from scipy.spatial.transform import Rotation
 from config import DEFAULT_DATA_DIR, DEFAULT_OUTPUT_DIR, StereoVOConfig
 from data_loader import SequenceData
 from evaluation import evaluate
+from imu import GyroIntegrator
 from vo_engine import MotionStep, StereoVO
 
 matplotlib.use("Agg")
@@ -44,6 +45,26 @@ def save_plot(path: Path, positions: np.ndarray) -> None:
         plt.close(fig)
 
 
+def save_tracks(path: Path, data: SequenceData, poses: np.ndarray, obs: np.ndarray, keyframes: dict) -> None:
+    """Write bundle-adjustment input in the layout of code/synth_ba_data.py (obs columns:
+    frame_idx, point_id, u_left, v_left, u_right; u_right is NaN where the right match failed)."""
+    n = len(poses)
+    np.savez_compressed(
+        path,
+        K=data.calibration.camera_matrix,
+        baseline=data.calibration.baseline_m,
+        timestamps=data.timestamps[:n],
+        poses_init=poses,
+        obs=obs,
+        obs_frame=obs[:, 0].astype(np.int32),
+        obs_point_id=obs[:, 1].astype(np.int32),
+        obs_u_left=obs[:, 2].astype(np.float32),
+        obs_v_left=obs[:, 3].astype(np.float32),
+        obs_u_right=obs[:, 4].astype(np.float32),
+        **keyframes,
+    )
+
+
 def save_results(
     directory: Path,
     data: SequenceData,
@@ -51,6 +72,7 @@ def save_results(
     steps: list[MotionStep],
     elapsed: float,
     debug_overlay: np.ndarray | None,
+    engine: StereoVO | None = None,
 ) -> dict:
     n = len(steps)
     diagnostics = {
@@ -58,13 +80,22 @@ def save_results(
         for field in fields(MotionStep)
         if field.name != "relative_transform"
     }
+    keyframes = {}
+    if engine is not None:
+        keyframe_indices = engine.keyframe_indices
+        is_keyframe = np.zeros(n, dtype=bool)
+        is_keyframe[keyframe_indices] = True
+        keyframes = {"keyframe_indices": keyframe_indices, "is_keyframe": is_keyframe}
     np.savez_compressed(
         directory / "vo_frontend_output.npz",
         timestamps=data.timestamps[:n],
         relative_transforms=np.stack([step.relative_transform for step in steps]),
         poses=poses,
         **diagnostics,
+        **keyframes,
     )
+    if engine is not None and engine.tracks is not None:
+        save_tracks(directory / "tracks.npz", data, poses, engine.tracks.observations(), keyframes)
     positions = poses[:, :3, 3]
     quaternions = Rotation.from_matrix(poses[:, :3, :3]).as_quat()
     # Keep neighboring quaternion signs consistent for readers that interpolate.
@@ -123,7 +154,9 @@ def run(args: argparse.Namespace) -> None:
     if output_dir.is_relative_to(data_root) or output_dir.is_relative_to(sequence_dir):
         raise ValueError("Choose an output directory outside the dataset.")
     data = SequenceData.load(sequence_dir)
-    engine = StereoVO(data.calibration, StereoVOConfig(stereo_cross_check=args.stereo_cross_check))
+    config = StereoVOConfig.from_overrides(getattr(args, "config_overrides", None) or {})
+    engine = StereoVO(data.calibration, config)
+    gyro = None if getattr(args, "no_imu", False) else GyroIntegrator(data.imu, data.calibration.imu_to_left_camera)
     cv2.setNumThreads(2)
 
     poses, steps = [], []
@@ -133,14 +166,18 @@ def run(args: argparse.Namespace) -> None:
     print(
         f"{args.sequence}: {data.calibration.width}x{data.calibration.height} stereo, "
         f"{len(data.timestamps)} timestamps, {len(data.imu)} IMU samples, "
-        f"baseline={data.calibration.baseline_m:.5f} m, "
-        f"stereo cross-check={'on' if args.stereo_cross_check else 'off'}",
+        f"baseline={data.calibration.baseline_m:.5f} m",
         flush=True,
     )
     with closing(data.stereo_frames(args.max_frames)) as frames:
         for index, left, right in frames:
             frame_start = perf_counter()
-            step, overlay = engine.process(left, right, debug=args.debug and debug_overlay is None)
+            imu_rotation = None
+            if gyro is not None and index > 0:
+                imu_rotation = gyro.relative_rotation(data.timestamps[index - 1], data.timestamps[index])
+            step, overlay = engine.process(
+                left, right, debug=args.debug and debug_overlay is None, imu_rotation=imu_rotation
+            )
             if overlay is not None:
                 debug_overlay = overlay
             pose = pose @ step.relative_transform
@@ -160,7 +197,7 @@ def run(args: argparse.Namespace) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir, prefix=".export-") as temporary:
         staged = Path(temporary)
-        metrics = save_results(staged, data, np.stack(poses), steps, elapsed, debug_overlay)
+        metrics = save_results(staged, data, np.stack(poses), steps, elapsed, debug_overlay, engine)
         for artifact in staged.iterdir():
             artifact.replace(output_dir / artifact.name)
     print(
@@ -172,6 +209,16 @@ def run(args: argparse.Namespace) -> None:
         print(f"Rigid-aligned position RMSE: {metrics['evaluation']['position_rmse_m']:.4f} m")
 
 
+def parse_overrides(items: list[str]) -> dict[str, str]:
+    overrides = {}
+    for item in items:
+        key, separator, value = item.partition("=")
+        if not separator or not key.strip():
+            raise ValueError(f"Expected KEY=VALUE, got {item!r}")
+        overrides[key.strip()] = value.strip()
+    return overrides
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Metric stereo visual odometry for the hackaTUM dataset.")
     parser.add_argument("--sequence", default="seq01", choices=[f"seq{i:02d}" for i in range(1, 21)])
@@ -180,15 +227,21 @@ def main() -> None:
     parser.add_argument("--max-frames", type=int, help="Process only the first N pairs.")
     parser.add_argument("--no-gui", action="store_true", help="Run headless (the default).")
     parser.add_argument("--debug", action="store_true", help="Save one image showing successful temporal tracks.")
-    parser.add_argument(
-        "--stereo-cross-check", action="store_true", help="Require stereo matches to return to the original corner."
-    )
     parser.add_argument("--log-every", type=int, default=20, help="Log every N frames (0 disables frame logs).")
+    parser.add_argument("--no-imu", action="store_true", help="Ignore the gyroscope for tracking and fallback.")
+    parser.add_argument(
+        "--set", dest="overrides", action="append", default=[], metavar="KEY=VALUE",
+        help="Override a StereoVOConfig field, e.g. --set use_keyframes=false (repeatable).",
+    )
     args = parser.parse_args()
     if args.max_frames is not None and args.max_frames < 1:
         parser.error("--max-frames must be positive.")
     if args.log_every < 0:
         parser.error("--log-every must be nonnegative.")
+    try:
+        args.config_overrides = parse_overrides(args.overrides)
+    except ValueError as error:
+        parser.error(str(error))
     try:
         run(args)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, cv2.error) as error:
