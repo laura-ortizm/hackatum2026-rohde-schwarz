@@ -1,14 +1,15 @@
 """Evaluate an external method (e.g. Laura's ORB-SLAM3) and test whether it improves our submission.
 
 The method must already be in out/<method>/seqXX.txt for all 20 sequences (use import_traj.py for
-ORB-SLAM3 output: `python import_traj.py <f_file> seqXX <method> --imu-frame` for stereo-inertial).
+ORB-SLAM3 output: `python import_traj.py <f_file> seqXX <method> --imu-frame --orb-frames`
+for stereo-inertial).
 
 Usage:
     python try_external.py orbslam3_si                # evaluate + test ensembles, no changes
     python try_external.py orbslam3_si --build        # also build hybrid_next + validate the zip if it helps
 
 What it tests on seq01-10 (scored independently, like the official metric):
-    positions:    current positions (ba_acc_all_0.02)  vs  average of current + method
+    positions:    current positions (ens_pos_v2fb)   vs  average of current + method
     orientation:  current ensemble (ens_ori_D)          vs  ensemble D + method
 and counts in how many of the 10 sequences each candidate is better (consistency, not just the mean).
 """
@@ -67,6 +68,9 @@ def main():
     print("per seq pos (alone / current / averaged):")
     for s, x, y, z in zip(TRAIN_SEQS, pm, pb, pe):
         print(f"   {s}: {x:6.3f} {y:6.3f} {z:6.3f}")
+    print("per seq orientation (alone / current / averaged):")
+    for s, x, y, z in zip(TRAIN_SEQS, om, ob, oe):
+        print(f"   {s}: {x:7.4f} {y:7.4f} {z:7.4f}")
 
     if a.build:
         pos_src = "_try_pos" if (pe.mean() < pb.mean() and (pe < pb).sum() >= 7) else POS_BASE

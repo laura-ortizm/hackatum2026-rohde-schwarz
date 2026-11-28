@@ -44,9 +44,13 @@ python code/run_orbslam3.py --orb-dir "$ORB_DIR" --vo "$HACKATUM_OUT/esteban_run
 python code/evaluate.py "$HACKATUM_OUT/orbslam3_si" --seqs seq01
 python code/run_orbslam3.py --orb-dir "$ORB_DIR" --vo "$HACKATUM_OUT/esteban_runs/v2" --seqs seq01
 
-python vo_challenge/benchmark.py --data-dir "$HACKATUM_DATA" \
-  --output-root "$HACKATUM_OUT/esteban_runs" --run-name v2 --first 1 --last 20
+python vo_challenge/main.py --sequence seq10 --no-gui --data-dir "$HACKATUM_DATA" \
+  --output-dir "$HACKATUM_OUT/esteban_runs/v2" --log-every 0
 python code/run_orbslam3.py --orb-dir "$ORB_DIR" --vo "$HACKATUM_OUT/esteban_runs/v2" --seqs seq10
+python vo_challenge/benchmark.py --data-dir "$HACKATUM_DATA" \
+  --output-root "$HACKATUM_OUT/esteban_runs" --run-name v2 --first 2 --last 9 --workers 1
+python vo_challenge/benchmark.py --data-dir "$HACKATUM_DATA" \
+  --output-root "$HACKATUM_OUT/esteban_runs" --run-name v2 --first 11 --last 20 --workers 1
 python code/run_orbslam3.py --orb-dir "$ORB_DIR" --vo "$HACKATUM_OUT/esteban_runs/v2"
 python code/run_orbslam3.py --orb-dir "$ORB_DIR" --stereo --seqs seq01 seq10
 ```
