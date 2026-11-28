@@ -54,3 +54,10 @@ def write_trajectory(path, t, pos, quat_xyzw):
         for ti, p, qi in zip(t, pos, q):
             f.write(f"{ti:.3f} {p[0]:.7f} {p[1]:.7f} {p[2]:.7f} "
                     f"{qi[0]:.7f} {qi[1]:.7f} {qi[2]:.7f} {qi[3]:.7f}\n")
+
+
+def gyro_correction():
+    """Optional 3x3 correction applied to the gyro in the camera frame (experiments only).
+    Set HACKATUM_GYRO_CORR to a .npy file; identity otherwise."""
+    path = os.environ.get("HACKATUM_GYRO_CORR")
+    return np.load(path) if path else np.eye(3)

@@ -16,7 +16,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 from scipy.spatial.transform import Slerp
 
-from common import TRAIN_SEQS, load_calib, load_imu, load_reference
+from common import gyro_correction, TRAIN_SEQS, load_calib, load_imu, load_reference
 
 
 def integrate_gyro(t_ms, w_cam, bias=np.zeros(3)):
@@ -32,7 +32,7 @@ def integrate_gyro(t_ms, w_cam, bias=np.zeros(3)):
 def gyro_in_cam(seq):
     t, _, gyr = load_imu(seq)
     R_ci = load_calib(seq)["T_cam_imu"][:3, :3]
-    return t, gyr @ R_ci.T
+    return t, gyr @ R_ci.T @ gyro_correction().T
 
 
 _cache = {}

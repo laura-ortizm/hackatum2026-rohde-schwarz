@@ -66,7 +66,7 @@ def init_points(obs, T, K, b):
 
 class StereoBA:
     def __init__(self, K, b, t_ms, obs, *, sigma_px=0.5, huber=1.0, gyro_dR=None, sigma_gyro_deg=None,
-                 sigma_acc=None, fixed=(0,)):
+                 sigma_acc=None, fixed=(0,), imu_pre=None, sigma_ba=0.3, g_norm=None, sigma_gnorm=0.005):
         self.K, self.b = K, float(b)
         self.t = np.asarray(t_ms) * 1e-3
         self.N = len(t_ms)
@@ -84,6 +84,25 @@ class StereoBA:
             sg = np.deg2rad(np.asarray(sigma_gyro_deg, float))
             self.sigma_gyro = np.broadcast_to(sg, (len(gyro_dR),)).copy()   # per-interval std
         self.sigma_acc = sigma_acc
+        # accelerometer (A2): preintegrated dv, dp between consecutive keyframes (imu_preint.preintegrate)
+        # extra unknowns appended after the 6N pose block: v_k (3N), gravity vector g (3), accel bias b_a (3)
+        self.imu = None
+        if imu_pre is not None:
+            assert len(imu_pre) == self.N - 1, "one preintegrated interval per consecutive keyframe pair"
+            ok = np.array([d["ok"] for d in imu_pre])
+            Wm = np.zeros((self.N - 1, 6, 6))
+            for m, d in enumerate(imu_pre):
+                C = d["cov"][3:9, 3:9] + 1e-18 * np.eye(6)
+                Wm[m] = np.linalg.inv(np.linalg.cholesky(C))           # whitening: W C W^T = I
+            self.imu = dict(ok=ok, W=Wm, dt=np.array([d["dt"] for d in imu_pre]),
+                            dv=np.array([d["dv"] for d in imu_pre]), dp=np.array([d["dp"] for d in imu_pre]),
+                            Jv=np.array([d["J_ba"]["dv"] for d in imu_pre]),
+                            Jp=np.array([d["J_ba"]["dp"] for d in imu_pre]), sigma_ba=sigma_ba,
+                            g_norm=g_norm, sigma_gnorm=sigma_gnorm)
+        self.n_extra = 3 * self.N + 6 if self.imu is not None else 0
+        self.iv = 6 * self.N                      # first velocity column
+        self.ig = 6 * self.N + 3 * self.N         # gravity columns
+        self.iba = self.ig + 3                    # accel-bias columns
         self.free = np.setdiff1d(np.arange(self.N), list(fixed))
         # observations grouped by point (for the Schur complement)
         self.order = np.argsort(self.pid, kind="stable")
@@ -118,7 +137,7 @@ class StereoBA:
         w[big] = self.huber / n[big]
         return w, n
 
-    def cost(self, Rm, t, X):
+    def cost(self, Rm, t, X, ext=None):
         """Robust cost; +inf if any observed point is behind/too close to its camera or non-finite."""
         r, z = self._reproj(Rm, t, X, jac=False)
         if not (np.all(np.isfinite(r)) and np.all(z > MIN_Z)):
@@ -130,7 +149,50 @@ class StereoBA:
             c += np.sum(e**2)
         if self.sigma_acc is not None:
             c += np.sum(self._acc_res(t) ** 2)
+        if self.imu is not None:
+            e, eb = self._imu_res(Rm, t, ext)
+            c += np.sum(e**2) + np.sum(eb**2)
         return 0.5 * c
+
+    def _unpack_ext(self, ext):
+        N = self.N
+        return ext[:3 * N].reshape(N, 3), ext[3 * N:3 * N + 3], ext[3 * N + 3:3 * N + 6]
+
+    def _imu_res(self, Rm, t, ext, jac=False):
+        """Whitened accelerometer residuals per keyframe pair (m -> m+1):
+            r_v = R_i^T (v_j - v_i - g dt) - (dv + Jv b_a)
+            r_p = R_i^T (p_j - p_i - v_i dt - 1/2 g dt^2) - (dp + Jp b_a)
+        plus a weak prior b_a / sigma_ba. With jac=True also returns the whitened Jacobian blocks
+        w.r.t. (theta_i, t_i, t_j, v_i, v_j, g, b_a), each (M-1, 6, 3)."""
+        I = self.imu
+        V, gv, ba = self._unpack_ext(ext)
+        dt = I["dt"][:, None]
+        RiT = np.transpose(Rm[:-1], (0, 2, 1))
+        xv = np.einsum("nij,nj->ni", RiT, V[1:] - V[:-1] - gv * dt)
+        xp = np.einsum("nij,nj->ni", RiT, t[1:] - t[:-1] - V[:-1] * dt - 0.5 * gv * dt**2)
+        rv = xv - I["dv"] - np.einsum("nij,j->ni", I["Jv"], ba)
+        rp = xp - I["dp"] - np.einsum("nij,j->ni", I["Jp"], ba)
+        e = np.einsum("nij,nj->ni", I["W"], np.c_[rv, rp])
+        e[~I["ok"]] = 0.0
+        eb = ba / I["sigma_ba"]
+        if I["g_norm"] is not None:     # physical prior: known magnitude of gravity
+            eb = np.r_[eb, (np.linalg.norm(gv) - I["g_norm"]) / I["sigma_gnorm"]]
+        if not jac:
+            return e, eb
+        n = len(dt); Z = np.zeros((n, 3, 3)); dtt = dt[:, :, None]
+        blocks = {
+            "th_i": np.concatenate([skew(xv), skew(xp)], 1),              # right perturbation of R_i
+            "t_i": np.concatenate([Z, -RiT], 1),
+            "t_j": np.concatenate([Z, RiT], 1),
+            "v_i": np.concatenate([-RiT, -RiT * dtt], 1),
+            "v_j": np.concatenate([RiT, Z], 1),
+            "g": np.concatenate([-RiT * dtt, -0.5 * RiT * dtt**2], 1),
+            "b_a": np.concatenate([-I["Jv"], -I["Jp"]], 1),
+        }
+        for k in blocks:
+            blocks[k] = np.einsum("nij,njk->nik", I["W"], blocks[k])
+            blocks[k][~I["ok"]] = 0.0
+        return e, eb, blocks
 
     def _gyro_res(self, Rm):
         Rk = Rot.from_matrix(Rm[:-1]); Rk1 = Rot.from_matrix(Rm[1:])
@@ -149,7 +211,7 @@ class StereoBA:
         return c[:, :1] * t[:-2] + c[:, 1:2] * t[1:-1] + c[:, 2:] * t[2:]
 
     # ------------------------------------------------------------------ one LM step
-    def _normal_equations(self, Rm, t, X):
+    def _normal_equations(self, Rm, t, X, ext=None):
         N, P = self.N, self.P
         r, z, Jc, Jl = self._reproj(Rm, t, X, jac=True)
         w, _ = self._weights(r)
@@ -160,10 +222,33 @@ class StereoBA:
         gl = np.zeros((P, 3)); np.add.at(gl, self.pid, np.einsum("mri,mr->mi", Jl * w[:, None, None], r))
         Hcl = np.einsum("mri,mrj->mij", wJc, Jl)  # (M,6,3)
 
-        H = np.zeros((6 * N, 6 * N))
+        nt = 6 * N + self.n_extra
+        H = np.zeros((nt, nt))
         for k in range(N):
             H[6 * k:6 * k + 6, 6 * k:6 * k + 6] += Hcc[k]
-        g = gc.ravel().copy()
+        g = np.zeros(nt); g[:6 * N] = gc.ravel()
+
+        if self.imu is not None:
+            e, eb, Jb = self._imu_res(Rm, t, ext, jac=True)
+            for m in range(N - 1):
+                if not self.imu["ok"][m]:
+                    continue
+                i, j = m, m + 1
+                cols = {"th_i": 6 * i, "t_i": 6 * i + 3, "t_j": 6 * j + 3, "v_i": self.iv + 3 * i,
+                        "v_j": self.iv + 3 * j, "g": self.ig, "b_a": self.iba}
+                names = list(cols)
+                Jm = np.concatenate([Jb[k][m] for k in names], 1)                       # (6, 21)
+                idx = np.concatenate([np.arange(cols[k], cols[k] + 3) for k in names])
+                np.add.at(H, (idx[:, None], idx[None, :]), Jm.T @ Jm)
+                np.add.at(g, idx, Jm.T @ e[m])
+            sb = self.imu["sigma_ba"]
+            H[self.iba:self.iba + 3, self.iba:self.iba + 3] += np.eye(3) / sb**2
+            g[self.iba:self.iba + 3] += eb[:3] / sb
+            if self.imu["g_norm"] is not None:
+                gv = self._unpack_ext(ext)[1]
+                Jg = (gv / np.linalg.norm(gv)) / self.imu["sigma_gnorm"]          # d|g|/dg / sigma
+                H[self.ig:self.ig + 3, self.ig:self.ig + 3] += np.outer(Jg, Jg)
+                g[self.ig:self.ig + 3] += Jg * eb[3]
 
         if self.gyro is not None:  # e = Log(G^T R_k^T R_k1); de/dth_k1 ~ I, de/dth_k ~ -R_k1^T R_k
             e = self._gyro_res(Rm)
@@ -197,16 +282,18 @@ class StereoBA:
             self._E_rc = (rows.ravel(), cols.ravel())
         return csr_matrix((blocks.ravel(), self._E_rc), shape=(6 * self.N, 3 * self.P))
 
-    def solve(self, T_init, X0, max_iter=30, mu=1e-3, tol=1e-8, verbose=False):
+    def solve(self, T_init, X0, ext0=None, max_iter=30, mu=1e-3, tol=1e-8, verbose=False):
         Rm = T_init[:, :3, :3].copy(); t = T_init[:, :3, 3].copy(); X = X0.copy()
-        cost = self.cost(Rm, t, X)
+        ext = None if self.imu is None else np.asarray(ext0, float).copy()
+        cost = self.cost(Rm, t, X, ext)
         if not np.isfinite(cost):
             raise ValueError("initial solution has points behind the camera or non-finite residuals")
-        free_idx = (6 * self.free[:, None] + np.arange(6)).ravel()
+        n6 = 6 * self.N
+        free_idx = np.r_[(6 * self.free[:, None] + np.arange(6)).ravel(), np.arange(n6, n6 + self.n_extra)]
         hist = [cost]
         stop = False
         for it in range(max_iter):
-            H, g, Hll, gl, Hcl = self._normal_equations(Rm, t, X)
+            H, g, Hll, gl, Hcl = self._normal_equations(Rm, t, X, ext)
             # scale-aware LM damping: mu * max(diag, floor) so unconstrained variables stay solvable
             dH = np.diag(H).copy(); fl = 1e-6 * max(dH.max(), 1.0)
             dL = Hll[:, [0, 1, 2], [0, 1, 2]]; flL = 1e-6 * max(dL.max(), 1.0)
@@ -221,16 +308,19 @@ class StereoBA:
                 # Schur complement: S = Hcc - sum Hcl Hll^-1 Hcl^T ; rhs = g_c - sum Hcl Hll^-1 g_l
                 B = np.einsum("mij,mjk->mik", Hcl, Hll_inv[self.pid])          # (M,6,3)
                 rhs = g.copy()
-                np.add.at(rhs.reshape(-1, 6), self.f, -np.einsum("mij,mj->mi", B, gl[self.pid]))
-                # S = Hd - E Hll^-1 E^T with E (6N x 3P) sparse: one 6x3 block per observation
-                S = Hd - (self._sparse_E(B) @ self._sparse_E(Hcl).T).toarray()
+                np.add.at(rhs[:n6].reshape(-1, 6), self.f, -np.einsum("mij,mj->mi", B, gl[self.pid]))
+                # S = Hd - E Hll^-1 E^T with E (6N x 3P) sparse: one 6x3 block per observation.
+                # Points only couple to the pose block; the IMU extras (v, g, b_a) are not touched.
+                S = Hd.copy()
+                S[:n6, :n6] -= (self._sparse_E(B) @ self._sparse_E(Hcl).T).toarray()
                 Sf = S[np.ix_(free_idx, free_idx)]
                 try:
-                    dx = np.zeros(6 * self.N)
+                    dx = np.zeros(n6 + self.n_extra)
                     dx[free_idx] = cho_solve(cho_factor(Sf), -rhs[free_idx])
                 except np.linalg.LinAlgError:
                     mu *= 10; continue
-                dxc = dx.reshape(-1, 6)
+                dxc = dx[:n6].reshape(-1, 6)
+                extn = None if ext is None else ext + dx[n6:]
                 # back-substitute points: dl = Hll^-1 (-g_l - sum Hcl^T dc)
                 tmp = -gl.copy()
                 np.add.at(tmp, self.pid, -np.einsum("mji,mj->mi", Hcl, dxc[self.f]))
@@ -238,9 +328,9 @@ class StereoBA:
                 Rn = Rm @ Rot.from_rotvec(dxc[:, :3]).as_matrix()
                 tn = t + dxc[:, 3:]
                 Xn = X + dl
-                new = self.cost(Rn, tn, Xn)
+                new = self.cost(Rn, tn, Xn, extn)
                 if new < cost:
-                    Rm, t, X, cost = Rn, tn, Xn, new
+                    Rm, t, X, cost, ext = Rn, tn, Xn, new, extn
                     mu = max(mu / 3, 1e-9)
                     break
                 mu *= 4
@@ -255,6 +345,7 @@ class StereoBA:
             if stop or cost == 0 or (hist[-2] - hist[-1]) / max(hist[-2], 1e-300) < tol:
                 break
         T = np.tile(np.eye(4), (self.N, 1, 1)); T[:, :3, :3] = Rm; T[:, :3, 3] = t
+        self.ext = ext
         return T, X, hist
 
     def reprojection_errors(self, T, X):
@@ -296,7 +387,9 @@ def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15):
 
 
 def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier_px=None,
-           gyro_dR=None, sigma_gyro_deg=None, sigma_acc=None, max_iter=30, verbose=False):
+           gyro_dR=None, sigma_gyro_deg=None, sigma_acc=None, max_iter=30, verbose=False, imu=None):
+    """imu: None, or dict(seq=..., td_ms=..., sigma_a=..., sigma_ba=...) to add accelerometer terms (A2);
+    alternatively dict(pre=<list from imu_preint.preintegrate over the keyframes>, g0=(3,), ...) for tests."""
     """BA on an npz-like dict. Returns T (N,4,4) for ALL frames and an info dict."""
     K, b, t = d["K"], float(d["baseline"]), d["timestamps"]
     T_init, obs = d["poses_init"], d["obs"]
@@ -366,10 +459,28 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
     kw["fixed"] = (anchor,)
     info["anchor_frame"] = int(kf[anchor])
     ids, X0, ok = init_points(obs_ba, T_init[kf], K, b)
+    ext0 = None
+    if imu is not None:
+        from imu_preint import SIGMA_A, gravity_init, preintegrate
+        if "pre" in imu:
+            pre, g0 = imu["pre"], np.asarray(imu["g0"], float)
+        else:
+            pre = preintegrate(imu["seq"], t, kf, imu["td_ms"], b_g=np.asarray(imu.get("b_g", np.zeros(3)), float),
+                               sigma_a=imu.get("sigma_a", SIGMA_A))
+            g0 = gravity_init(imu["seq"], t[kf], T_init[kf, :3, :3], imu["td_ms"])
+        tk = t[kf] * 1e-3
+        V0 = np.gradient(T_init[kf, :3, 3], tk, axis=0)           # finite-difference velocities
+        if imu.get("g_norm") is not None:            # start the optimiser at the known magnitude
+            g0 = g0 / np.linalg.norm(g0) * imu["g_norm"]
+        ext0 = np.r_[V0.ravel(), g0, np.zeros(3)]
+        kw.update(imu_pre=pre, sigma_ba=imu.get("sigma_ba", 0.3), g_norm=imu.get("g_norm"),
+                  sigma_gnorm=imu.get("sigma_gnorm", 0.005))
+        info["imu_intervals_ok"] = int(sum(p_["ok"] for p_ in pre))
     ba = StereoBA(K, b, t[kf], obs_ba, **kw)
-    T_kf, X, hist = ba.solve(T_init[kf], X0, max_iter=max_iter, verbose=verbose)
+    T_kf, X, hist = ba.solve(T_init[kf], X0, ext0, max_iter=max_iter, verbose=verbose)
     info["iters"] = len(hist) - 1
 
+    ext_prev = getattr(ba, "ext", None)
     if outlier_px is not None:  # 6 <-> 7 loop: drop gross outliers and re-solve
         err, z = ba.reprojection_errors(T_kf, X)
         keep = (err < outlier_px) & (z > MIN_Z)
@@ -381,14 +492,17 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
             kw["fixed"] = (int(np.argmax(np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf)))),)
             ba = StereoBA(K, b, t[kf], obs_ba, **kw)
             X0 = np.array([old[p] for p in ba.point_ids])
-            T_kf, X, hist2 = ba.solve(T_kf, X0, max_iter=max_iter, verbose=verbose)
+            T_kf, X, hist2 = ba.solve(T_kf, X0, None if imu is None else ext_prev, max_iter=max_iter, verbose=verbose)
             info["iters2"] = len(hist2) - 1
             info["anchor_frame"] = int(kf[kw["fixed"][0]])
             info["frames_without_obs"] = int((np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf)) == 0).sum())
 
+    if imu is not None:   # report the IMU estimates of the final pass
+        Vh, gh, bh = ba._unpack_ext(ba.ext)
+        info.update(g_est=gh.round(4).tolist(), g_norm=float(np.linalg.norm(gh)), b_a_est=bh.round(4).tolist())
     err, _ = ba.reprojection_errors(T_kf, X)
     info["reproj_median_px"] = float(np.median(err))
-    info["final_cost"] = float(ba.cost(T_kf[:, :3, :3], T_kf[:, :3, 3], X))
+    info["final_cost"] = float(ba.cost(T_kf[:, :3, :3], T_kf[:, :3, 3], X, getattr(ba, "ext", None)))
     if ba.gyro is not None:
         info["gyro_cost"] = float(0.5 * np.sum(ba._gyro_res(T_kf[:, :3, :3]) ** 2))
     T = T_init.copy()
