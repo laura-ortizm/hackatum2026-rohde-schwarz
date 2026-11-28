@@ -45,7 +45,7 @@ def run_one(seq, a):
     if a.accel:
         if a.sigma_gyro_deg is None:
             raise ValueError("--accel needs --sigma-gyro-deg (the time offset is estimated there)")
-        imu = dict(seq=seq, td_ms=td, sigma_a=a.sigma_a, sigma_ba=a.sigma_ba,
+        imu = dict(seq=seq, td_ms=td, sigma_a=a.sigma_a, sigma_ba=a.sigma_ba, g_norm=a.g_norm,
                    b_g=bias if a.use_bias else np.zeros(3))   # same gyro bias as the gyro terms
     T, info = run_ba(d, keyframe_every=a.keyframe_every, min_track=a.min_track, sigma_px=a.sigma_px,
                      huber=a.huber, outlier_px=a.outlier_px, gyro_dR=gyro,
@@ -75,6 +75,7 @@ def main():
     ap.add_argument("--accel", action="store_true", help="add accelerometer preintegration terms (A2)")
     ap.add_argument("--sigma-a", type=float, default=0.038, help="accelerometer noise density m/s^2/sqrt(Hz)")
     ap.add_argument("--sigma-ba", type=float, default=0.3, help="prior std of the accelerometer bias m/s^2")
+    ap.add_argument("--g-norm", type=float, default=None, help="known |g| in m/s^2 (soft prior, sigma 0.005); free if omitted")
     ap.add_argument("--max-iter", type=int, default=20)
     ap.add_argument("--workers", type=int, default=5)
     a = ap.parse_args()

@@ -66,7 +66,7 @@ def init_points(obs, T, K, b):
 
 class StereoBA:
     def __init__(self, K, b, t_ms, obs, *, sigma_px=0.5, huber=1.0, gyro_dR=None, sigma_gyro_deg=None,
-                 sigma_acc=None, fixed=(0,), imu_pre=None, sigma_ba=0.3):
+                 sigma_acc=None, fixed=(0,), imu_pre=None, sigma_ba=0.3, g_norm=None, sigma_gnorm=0.005):
         self.K, self.b = K, float(b)
         self.t = np.asarray(t_ms) * 1e-3
         self.N = len(t_ms)
@@ -97,7 +97,8 @@ class StereoBA:
             self.imu = dict(ok=ok, W=Wm, dt=np.array([d["dt"] for d in imu_pre]),
                             dv=np.array([d["dv"] for d in imu_pre]), dp=np.array([d["dp"] for d in imu_pre]),
                             Jv=np.array([d["J_ba"]["dv"] for d in imu_pre]),
-                            Jp=np.array([d["J_ba"]["dp"] for d in imu_pre]), sigma_ba=sigma_ba)
+                            Jp=np.array([d["J_ba"]["dp"] for d in imu_pre]), sigma_ba=sigma_ba,
+                            g_norm=g_norm, sigma_gnorm=sigma_gnorm)
         self.n_extra = 3 * self.N + 6 if self.imu is not None else 0
         self.iv = 6 * self.N                      # first velocity column
         self.ig = 6 * self.N + 3 * self.N         # gravity columns
@@ -174,6 +175,8 @@ class StereoBA:
         e = np.einsum("nij,nj->ni", I["W"], np.c_[rv, rp])
         e[~I["ok"]] = 0.0
         eb = ba / I["sigma_ba"]
+        if I["g_norm"] is not None:     # physical prior: known magnitude of gravity
+            eb = np.r_[eb, (np.linalg.norm(gv) - I["g_norm"]) / I["sigma_gnorm"]]
         if not jac:
             return e, eb
         n = len(dt); Z = np.zeros((n, 3, 3)); dtt = dt[:, :, None]
@@ -240,7 +243,12 @@ class StereoBA:
                 np.add.at(g, idx, Jm.T @ e[m])
             sb = self.imu["sigma_ba"]
             H[self.iba:self.iba + 3, self.iba:self.iba + 3] += np.eye(3) / sb**2
-            g[self.iba:self.iba + 3] += eb / sb
+            g[self.iba:self.iba + 3] += eb[:3] / sb
+            if self.imu["g_norm"] is not None:
+                gv = self._unpack_ext(ext)[1]
+                Jg = (gv / np.linalg.norm(gv)) / self.imu["sigma_gnorm"]          # d|g|/dg / sigma
+                H[self.ig:self.ig + 3, self.ig:self.ig + 3] += np.outer(Jg, Jg)
+                g[self.ig:self.ig + 3] += Jg * eb[3]
 
         if self.gyro is not None:  # e = Log(G^T R_k^T R_k1); de/dth_k1 ~ I, de/dth_k ~ -R_k1^T R_k
             e = self._gyro_res(Rm)
@@ -463,7 +471,10 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
         tk = t[kf] * 1e-3
         V0 = np.gradient(T_init[kf, :3, 3], tk, axis=0)           # finite-difference velocities
         ext0 = np.r_[V0.ravel(), g0, np.zeros(3)]
-        kw.update(imu_pre=pre, sigma_ba=imu.get("sigma_ba", 0.3))
+        kw.update(imu_pre=pre, sigma_ba=imu.get("sigma_ba", 0.3), g_norm=imu.get("g_norm"),
+                  sigma_gnorm=imu.get("sigma_gnorm", 0.005))
+        if imu.get("g_norm") is not None:
+            g0 = g0 / np.linalg.norm(g0) * imu["g_norm"]
         info["imu_intervals_ok"] = int(sum(p_["ok"] for p_ in pre))
     ba = StereoBA(K, b, t[kf], obs_ba, **kw)
     T_kf, X, hist = ba.solve(T_init[kf], X0, ext0, max_iter=max_iter, verbose=verbose)

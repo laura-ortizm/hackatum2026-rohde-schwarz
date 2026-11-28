@@ -108,3 +108,30 @@ dense pose block.
 | Version | Pos (mm) | Ori (°) |
 |---|---|---|
 | **hybrid_v5** = positions from `ba_acc_kf2` (`--keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02`) + orientation `ens_ori_D` | **1.863** | **0.1904** |
+
+## How much of the error is the reference's own? — three-cornered hat (atomic-clock metrology)
+With three trajectories R (reference), A (ours, hybrid_v5) and B (an independent-ish method), pairwise mean squared
+differences after rigid alignment give each one's own variance, e.g. σ_R² = (σ_AR² + σ_BR² − σ_AB²)/2.
+
+| B | σ_reference (calm seqs, RMS) | σ_ours (calm seqs, RMS) | A–R total |
+|---|---|---|---|
+| VO v4 (different detection grid) | 1.31 mm | 1.19 mm | 1.77 mm |
+| VO v5 | 1.40 mm | 1.09 mm | 1.77 mm |
+| BA on v4 tracks (too correlated with A, not reliable) | 1.69 mm | 0.54 mm | 1.77 mm |
+
+- In the calm sequences, **~1.3–1.4 mm RMS of the 1.77 mm difference is the reference's own error**, and ~1.1–1.2 mm is ours.
+  A perfect trajectory would still score ~1.2 mm (mean distance) on these sequences — the same floor for every team.
+  We are at 1.53 mm: at most ~0.3 mm of headroom there.
+- seq10 gives negative variances: in fast motion the methods (and probably the IMU-driven reference) are correlated,
+  so the formula does not apply. The remaining competition is in fast motion.
+
+## Physical gravity prior (`--g-norm 9.80`)
+- Accelerometer magnitude in quasi-static moments: **9.80 ± 0.02 m/s²** in all sequences (local g ≈ 9.807): the
+  accelerometer is well calibrated, and the BA's free |g| estimates (9.68–10.11) are only gravity/bias coupling.
+- Soft prior |g| = 9.80 (σ = 0.005, analytic gradient checked numerically): seq10 4.822 → 4.827, seq01 1.640 → 1.637,
+  seq04 1.947 → 1.942, seq08 2.339 → 2.336 mm → **neutral**; kept as an option, submission unchanged.
+
+## Quantum?
+Bundle adjustment is continuous nonlinear least squares with ~10⁴ unknowns; no current quantum algorithm (QAOA,
+VQE, annealing) offers an advantage there. Quantum computer vision does phrase robust fitting / rotation averaging as
+QUBO problems, but those parts are already solved well classically here (Huber loss, RANSAC). Outlook only.
