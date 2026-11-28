@@ -56,6 +56,47 @@ def rotation_residuals(seq, td_ms, bias=np.zeros(3)):
     return (dR_gyr.inv() * dR_ref).as_rotvec() / dt
 
 
+def estimate_td_from_traj(seq, t_img, quats, td_grid=np.arange(-60, 40.01, 0.5), frames=None):
+    """Same idea as calibrate(), but against ANY trajectory (e.g. our VO), so it works on seq11-20.
+    Returns (td_ms, bias_rad_s, residual_rad_s)."""
+    t, w = gyro_in_cam(seq)
+    interp = integrate_gyro(t, w)
+    Rtr = R.from_quat(quats)
+    idx_all = np.arange(len(t_img) - 1) if frames is None else frames
+
+    def resid(td):
+        ts = t_img + td
+        ok = (ts[idx_all] >= t[0]) & (ts[idx_all + 1] <= t[-1])
+        idx = idx_all[ok]
+        Rg = interp(np.clip(ts, t[0], t[-1]))
+        dR_tr = Rtr[idx].inv() * Rtr[idx + 1]
+        dR_g = Rg[idx].inv() * Rg[idx + 1]
+        return (dR_g.inv() * dR_tr).as_rotvec() / (np.diff(t_img)[idx][:, None] * 1e-3)
+
+    def cost(td):
+        r = resid(td); b = -np.median(r, 0)          # median: robust to VO glitches
+        e = np.linalg.norm(r + b, axis=1)
+        return np.mean(np.minimum(e, 3 * np.median(e))), b
+
+    c = [cost(td)[0] for td in td_grid]
+    i = int(np.argmin(c))
+    fine = np.arange(td_grid[i] - 0.5, td_grid[i] + 0.501, 0.05)
+    cf = [cost(td) for td in fine]
+    j = int(np.argmin([x[0] for x in cf]))
+    return float(fine[j]), cf[j][1], cf[j][0]
+
+
+def gyro_relative_rotations(seq, t_img, td_ms, bias=np.zeros(3)):
+    """Gyro-measured relative rotation between consecutive frames (rotvecs, camera frame), and a mask
+    `ok` (N-1,) of intervals fully covered by IMU data. Callers must not trust intervals with ok=False."""
+    t, w = gyro_in_cam(seq)
+    interp = integrate_gyro(t, w, bias)
+    tq = t_img + td_ms
+    ok = (tq[:-1] >= t[0]) & (tq[1:] <= t[-1])
+    Rg = interp(np.clip(tq, t[0], t[-1]))
+    return (Rg[:-1].inv() * Rg[1:]).as_rotvec(), ok
+
+
 def calibrate(seq, td_grid=np.arange(-40, 40.01, 0.5)):
     costs, biases = [], []
     for td in td_grid:

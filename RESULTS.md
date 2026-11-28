@@ -6,4 +6,46 @@ Mean error over seq01–10 (`python code/evaluate.py out/<method>`). Lower is be
 |---|---|---|---|---|
 | gyro | Carles | gyro-only orientation, position = 0 (safety net) | 144.04 | 0.364 |
 | esteban_stereo_boost_v1 | Esteban | keyframes + local map, sub-pixel stereo, gyro guidance, LM refine on | 2.37 | 0.215 |
-| esteban_stereo_boost_v2 | Esteban | v1 + persistent BA tracks (`tracks.npz`) + healthy keyframe retention on fail (keeps clean local-map KFs through blur); soft gyro LM prior available via `--set use_gyro_prior_in_lm=true` (off by default) | 2.29 | 0.210 |
+| esteban_stereo_boost_v2 | Esteban | v1 + persistent BA tracks (`tracks.npz`) + healthy keyframe retention on fail | 2.29 | 0.210 |
+| esteban_v2 (re-run here) | Esteban/Claude | same code, re-run on all 20 seqs (run-to-run variation, mostly seq10) | 2.475 | 0.2145 |
+| ba_kf3_all | Claude | global stereo BA on Esteban's tracks, every 3rd frame + motion-only refine for the rest, Huber 1σ | **2.345** | 0.2414 |
+| ba_kf3_h3 | Claude | as above, Huber 3σ | 2.391 | 0.2420 |
+| hybrid_v1 | Claude | positions from ba_kf3_all + orientations from esteban_v2 (metric scores them independently) | 2.345 | 0.2145 |
+| ba_kf3_g0.01 | Claude | keyframe BA **+ gyro terms** (σ = 0.01° per frame, composed between keyframes; time offset estimated from the VO per sequence) | 1.980 | 0.2128 |
+| hybrid_v2 | Claude | positions from ba_kf3_g0.01 + orientation = 50/50 geodesic average of esteban_v2 and ba_kf3_g0.01 | 1.980 | 0.2004 |
+| esteban_v4 / v5 | Claude | front-end variants: v4 grid 7×10 + track_cell_quota 14; v5 corner/track min distance 6/7 + local_map_keyframes 3 | 2.664 / 2.643 | 0.2212 / 0.1999 |
+| ba_v4_g0.01 / ba_v5_g0.01 | Claude | BA + gyro on the variants | 2.048 / 2.348 | 0.2059 / 0.2181 |
+| **hybrid_v3** | Claude | **positions from ba_kf3_g0.01; orientation = chordal mean of esteban_v2, esteban_v5, ba_kf3_g0.01, ba_v4_g0.01 (`ensemble.py`), better than hybrid_v2 in 8/10 seqs** | **1.980** | **0.1904** |
+
+## Experiments (seq01–10 unless noted)
+
+| Question | Result | Decision |
+|---|---|---|
+| BA on synthetic seq01 (0.3 px noise, 3 % outliers) | 5.67 mm / 0.38° → 0.18 mm / 0.007° | BA engine is correct |
+| All frames vs every 3rd frame (seq01) | 1.655 vs 1.652 mm; 200–250 s vs 30–45 s | keyframes every 3 |
+| Minimum track length 10 (seq01) | 1.658 vs 1.655 mm | no effect |
+| Huber threshold 1σ vs 3σ (all) | 2.345 vs 2.391 mm | 1σ |
+| Outlier removal at 1.5 px + re-solve (seq01) | 1.676 vs 1.655 mm | not used |
+| More iterations (60 vs 20, seq01) | identical | 20 is enough |
+| Gyro terms inside BA (σ = 0.03°, seq01, calm) | 1.654 vs 1.655 mm | no gain on calm seqs |
+| Gyro terms inside BA, seq10 (fast), σ sweep 0.001–0.3° | best σ = 0.01°: 9.38 → 5.90 mm, 0.74 → 0.46° | **use σ = 0.01°** (generalises: calm seqs unchanged) |
+| Time offset for the gyro on seq10: VO estimate (−10.4 ms) vs other values | BA cost minimum at −10 ms (= VO estimate); reference error keeps falling up to +2 ms without physical reason | keep the VO estimate |
+| Time shift of the whole trajectory vs reference | optimum 0 ms in 8–9/10 seqs | reference is in sync with images |
+| Every frame / every 2nd frame with gyro (seq10) | 6.4–6.9 / 5.95 vs 5.90 mm | keep every 3rd |
+| Orientation: 50/50 average of VO and BA+gyro | 0.2145 / 0.2128 → 0.2004° (leave-one-out weight 0.2069) | use w = 0.5 |
+| Positions: average of VO and BA+gyro | 2.043 vs 1.980 mm | BA only |
+| Merging tracks of the same physical point (3D + SIFT + reprojection check) | neutral with strict checks, harmful without | not used |
+| Second identical front-end run | byte-identical (deterministic) | ensembles need different settings |
+| Position ensembles (BA v2+v4, +v5) | 1.977 / 2.060 vs 1.980 mm | keep BA v2 positions |
+| Orientation ensembles of VO/BA runs | best 0.1881 (2 runs, 6/10 seqs better), chosen 0.1904 (4 runs, 8/10 seqs better), all 6 runs 0.1931 | use the 4-run mean (most consistent) |
+| Gyro + VO orientation fusion (cross-validated λ) | 0.2145 → 0.2145° (leave-one-out) | no gain |
+| Motion-prior smoothing of positions (cross-validated λ) | 2.475 → 2.470 mm | no gain (errors are drift, not jitter) |
+| Camera–IMU time offset from VO vs from reference | agree within ~1–6 ms | usable on seq11–20 |
+| Gyro bias | < 0.1°/s | ignore |
+| Global scale correction | scale varies 0.989–1.008 per seq | not justified |
+
+## Findings about the reference
+- Time offset camera–IMU differs per recording (−1 to −35 ms).
+- **Start-up tilt jump**: in 8/10 sequences the reference orientation is tilted by 0.3–1.8° (about horizontal axes only) for the first 34–43 frames (~1.1–1.4 s), then jumps to the corrected tilt within 1–3 frames (ZED SDK gravity refinement). A simple accelerometer model does not predict its size, so we do not try to mimic it.
+- seq10 (fast motion) dominates the mean position error (~9–10 mm vs 1–2 mm for the others).
+- In the test set, **seq19 looks like seq10** (rotation p95 27°/s, median track length 4); the other test sequences are calm.

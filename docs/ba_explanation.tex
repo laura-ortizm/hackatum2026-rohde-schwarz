@@ -1,0 +1,192 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage[margin=2.5cm]{geometry}
+
+\begin{document}
+
+\section*{Bundle adjustment: what we minimise}
+
+\subsection*{The cost function}
+\begin{equation}
+\arg\min_{\{X_i\},\,\{C_k\}} \; \sum_{i,k} \left\| \, p_i^k - g(X_i, C_k) \, \right\|^2
+\end{equation}
+
+\begin{itemize}
+  \item $X_i \in \mathbb{R}^3$: position of 3D point $i$ in the world frame (unknown).
+  \item $C_k = (R_k, t_k)$: pose of the camera at frame $k$ (unknown).
+  \item $p_i^k$: pixel where point $i$ was \emph{measured} in image $k$ (given by the tracker).
+  \item $g(X_i, C_k)$: pixel where point $i$ \emph{should} appear for the current guesses of $X_i$ and $C_k$.
+\end{itemize}
+
+\subsection*{How we know $g$}
+$g$ is not estimated: it is the camera model, built from the pose and the calibration.
+
+\paragraph{Step 1: world frame $\rightarrow$ camera frame (uses the pose).}
+\begin{equation}
+X_c = \begin{pmatrix} X_c \\ Y_c \\ Z_c \end{pmatrix} = R_k^{\top}\,\left(X_i - t_k\right)
+\end{equation}
+
+\paragraph{Step 2: pinhole projection (uses the calibration).}
+\begin{align}
+u_L &= f_x \,\frac{X_c}{Z_c} + c_x, &
+v   &= f_y \,\frac{Y_c}{Z_c} + c_y, &
+u_R &= f_x \,\frac{X_c - b}{Z_c} + c_x
+\end{align}
+with $f_x = f_y = 370.37$\,px, $c_x = 502.08$\,px, $c_y = 305.16$\,px and baseline $b = 4.996$\,cm
+(from \texttt{calibration.json}). The images are rectified, so $v_R = v_L$.
+
+\paragraph{Numeric example.} Camera at the origin, point at $X_c = (0.1,\ 0.05,\ 1.0)$\,m:
+\begin{align*}
+u_L &= 370.37 \cdot \tfrac{0.1}{1.0} + 502.08 = 539.1\ \text{px}\\
+v   &= 370.37 \cdot \tfrac{0.05}{1.0} + 305.16 = 323.7\ \text{px}\\
+u_R &= 370.37 \cdot \tfrac{0.1 - 0.05}{1.0} + 502.08 = 520.6\ \text{px}
+\end{align*}
+Disparity: $d = u_L - u_R = 18.5$\,px $= f_x b / Z_c$, which is how stereo gives depth.
+
+\subsection*{What ``exactly right'' means: an iterative fit}
+The true $X_i$ and $C_k$ are unknown. The optimiser proceeds by trial and error:
+\begin{enumerate}
+  \item \textbf{Guess} all poses $C_k$ and points $X_i$ (initial guess from the visual odometry).
+  \item \textbf{Predict} $g(X_i, C_k)$ for every observation.
+  \item \textbf{Compare} with the measurement: residual $r_i^k = p_i^k - g(X_i, C_k)$.
+  \item \textbf{Adjust} $X_i, C_k$ to reduce $\sum \|r_i^k\|^2$ (Levenberg--Marquardt) and repeat.
+\end{enumerate}
+If the guesses equal the true values, every residual reduces to measurement noise
+($\sim 0.1$--$0.5$\,px). A pose that is wrong by 1\,mm shifts the predictions in that frame by a
+fraction of a pixel; summed over hundreds of points the cost grows, and the optimiser corrects it.
+With Gaussian pixel noise, this minimum is the maximum-likelihood estimate.
+
+% =====================================================================
+\section*{Our version}
+
+\subsection*{1. Unknowns and what stays fixed}
+\begin{itemize}
+  \item \textbf{Optimised:} all camera poses $C_k=(R_k,t_k)$, $k=1,\dots,N$ ($N\approx 600$), and all 3D points $X_i$.
+  \item \textbf{Fixed:}
+  \begin{itemize}
+    \item the first pose $C_1 = (I, 0)$. Otherwise the whole solution could be shifted and rotated
+      freely without changing the cost (\emph{gauge freedom}): the problem would have no unique minimum.
+    \item the calibration $f_x, f_y, c_x, c_y, b$. The baseline $b$ sets the \textbf{scale}: changing it would
+      rescale our trajectory, and the evaluation does \emph{not} correct scale.
+  \end{itemize}
+  \item \textbf{Rotation parametrisation:} $R_k = \operatorname{Exp}(\theta_k)$ with a rotation vector
+  $\theta_k\in\mathbb{R}^3$ (3 numbers, no constraints), so each pose has 6 parameters.
+\end{itemize}
+
+\subsection*{2. Stereo residuals}
+Each observation of point $i$ in frame $k$ gives three measured numbers $(u_L, v, u_R)$
+and therefore three residuals:
+\begin{equation}
+r_i^k \;=\;
+\begin{pmatrix} u_{L,i}^k \\ v_i^k \\ u_{R,i}^k \end{pmatrix}
+-
+\begin{pmatrix} g_L(X_i, C_k) \\ g_v(X_i, C_k) \\ g_R(X_i, C_k) \end{pmatrix}
+\quad [\text{px}]
+\end{equation}
+The right-image residual is what constrains depth (and therefore scale). We measure errors in
+\textbf{pixels}, not in depth: pixel noise is approximately Gaussian, while depth noise is not
+($\delta Z \approx \frac{Z^2}{f_x b}\,\delta d$ grows with $Z^2$ and is skewed).
+With our small baseline, at $Z = 1$\,m one pixel of disparity is $\approx 5.4$\,cm of depth.
+
+\subsection*{3. Robust loss}
+Plain least squares minimises $\sum \|r\|^2$, so one wrong match with a 30\,px error
+contributes as much as $10\,000$ good points with 0.3\,px. We replace the square by a function
+$\rho$ that grows more slowly for large errors ($s$ = residual norm, $\delta$ = threshold, $\approx 1$\,px):
+\begin{align}
+\text{Huber:}\quad \rho(s) &=
+\begin{cases}
+s^2 & |s|\le\delta\\
+2\delta|s|-\delta^2 & |s|>\delta
+\end{cases}
+\\[4pt]
+\text{Cauchy:}\quad \rho(s) &= \delta^2\,\log\!\left(1+\frac{s^2}{\delta^2}\right)
+\end{align}
+
+\begin{center}
+\begin{tabular}{lccc}
+\toprule
+residual & $s^2$ & Huber ($\delta=1$) & Cauchy ($\delta=1$) \\
+\midrule
+0.3 px & 0.09 & 0.09 & 0.09 \\
+3 px & 9 & 5 & 2.3 \\
+30 px & 900 & 59 & 6.8 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Good points are treated as before; outliers lose almost all their influence.
+Statistically: least squares assumes Gaussian noise, real matches have heavy tails.
+In \texttt{scipy.optimize.least\_squares}: \texttt{loss='huber', f\_scale=1.0}.
+
+\subsection*{4. Gyroscope terms}
+The gyro measures the angular velocity $\omega_m$ at 200\,Hz in the IMU frame. Rotated into the
+camera frame with the fixed calibration $R_{CI}$ (from \texttt{imu\_to\_left\_camera}):
+\begin{equation}
+\omega_C = R_{CI}\,\omega_m, \qquad \omega_m = \omega + b_g + n_g
+\end{equation}
+($b_g$: gyro bias, $n_g$: noise). Integrating between the times of frames $k$ and $k{+}1$
+(about 7 gyro samples, $\Delta t_j \approx 5$\,ms) gives the relative rotation measured by the gyro:
+\begin{equation}
+\Delta R^{\text{gyro}}_{k,k+1} \;=\; \prod_{j \,\in\, [t_k + t_d,\; t_{k+1} + t_d]}
+\operatorname{Exp}\!\big( (\omega_{C,j} - b_g)\,\Delta t_j \big)
+\end{equation}
+where $t_d$ is the camera--IMU time offset. The BA has its own estimate of the same rotation,
+$\Delta R^{\text{BA}}_{k,k+1} = R_k^{\top} R_{k+1}$. Both should agree, so we add the residual
+\begin{equation}
+r^{\text{gyro}}_k \;=\; \operatorname{Log}\!\Big( \big(\Delta R^{\text{gyro}}_{k,k+1}\big)^{\top}\, \Delta R^{\text{BA}}_{k,k+1} \Big) \;\in \mathbb{R}^3
+\quad [\text{rad}]
+\end{equation}
+i.e.\ the angle (as a rotation vector) by which camera and gyro disagree.
+
+\paragraph{Weight.} Pixels and radians have different units and different noise, so each residual
+is divided by its standard deviation (whitening):
+\begin{equation}
+\tilde r_i^k = \frac{r_i^k}{\sigma_{\text{px}}}, \qquad
+\tilde r^{\text{gyro}}_k = \frac{r^{\text{gyro}}_k}{\sigma_{\text{gyro}}\sqrt{t_{k+1}-t_k}}
+\end{equation}
+with $\sigma_{\text{px}}\approx 0.3$--$0.5$\,px and $\sigma_{\text{gyro}}$ the gyro noise density
+(rad\,s$^{-1/2}$; discretisation in Sol\`a, Appendix~E). This is the maximum-likelihood weighting.
+
+\paragraph{Why it helps.} The gyro is very precise over short intervals but drifts over long ones;
+the camera does not drift but is noisy frame to frame and fails on blurred or fast frames.
+Together they are better than either alone.
+
+\paragraph{What must be right first (measured on seq01--seq10).}
+\begin{itemize}
+  \item $R_{CI}$: given in the calibration.
+  \item $t_d$: \textbf{different for each recording} ($-1$ to $-35$\,ms), so it must be estimated per sequence
+  (on seq11--20: by comparing our visual rotations with the gyro). A wrong $t_d$ makes the gyro
+  report rotations at the wrong instant and biases the solution.
+  \item $b_g$: negligible ($<0.1^\circ$/s); it can be kept at zero or added as 3 extra unknowns.
+\end{itemize}
+
+\subsection*{5. Complete cost}
+\begin{equation}
+\boxed{
+\min_{\{C_k\}_{k\ge 2},\,\{X_i\}}\;
+\sum_{i,k} \rho\!\left( \left\| \frac{r_i^k}{\sigma_{\text{px}}} \right\| \right)
+\;+\;
+\sum_{k} \left\| \frac{r^{\text{gyro}}_k}{\sigma_{\text{gyro}}\sqrt{t_{k+1}-t_k}} \right\|^2
+}
+\end{equation}
+Optional extra term (motion prior): a hand moves smoothly, so penalise accelerations,
+$\lambda_a \sum_k \| t_{k+1} - 2t_k + t_{k-1} \|^2$, to remove frame-to-frame jitter.
+
+\subsection*{6. Practical plan}
+\begin{enumerate}
+  \item \textbf{Initial guess} from the visual odometry (PnP per frame), refined with motion-only BA
+    (iterative PnP: one pose, points fixed).
+  \item \textbf{Global stereo BA with robust loss}, first on the synthetic test
+    (\texttt{synth\_ba\_data.py}: 5.7\,mm before BA, target $<1$\,mm), then on real data.
+  \item If convergence is poor: inverse-depth points
+    $X_i = C_{a(i)}\!\left(\tfrac{1}{\rho_i}\,K^{-1}(u,v,1)^\top\right)$, anchored in the first frame that saw them.
+  \item Add the gyro terms (per-sequence $t_d$), then the motion prior if time allows.
+  \item Every step: score on seq01--seq10 with \texttt{evaluate.py}.
+\end{enumerate}
+
+\paragraph{Size of the problem.} $\approx 600$ poses $\times\, 6$ + $\approx 3000$ points $\times\, 3$
+$\approx 13\,000$ unknowns, $\approx 250\,000$ observations $\times\, 3$ residuals. The Jacobian is
+very sparse (each residual depends on one pose and one point), so we pass its sparsity pattern
+(\texttt{jac\_sparsity}) to the solver.
+
+\end{document}
