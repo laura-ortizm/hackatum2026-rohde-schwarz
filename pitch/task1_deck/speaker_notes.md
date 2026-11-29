@@ -1,10 +1,10 @@
 # Task 1: pitch script (TumTumSahur)
 
-About 765 words in total, roughly 5.9 minutes at 130 words per minute.
+About 778 words in total, roughly 6.0 minutes at 130 words per minute.
 
 ### 1. Millimetre tracking
 
-Our Task 1 result: 1.695 millimetres mean position error and 0.185 degrees mean orientation error on the ten training recordings, scored with our replica of the organisers’ metric. Stereo visual odometry, a bundle adjustment with gyroscope and accelerometer terms, and ensembles, including Laura’s ORB-SLAM3 in the calm recordings.
+Our Task 1 result: 1.678 millimetres mean position error and 0.185 degrees mean orientation error on the ten training recordings, scored with our replica of the organisers’ metric. Stereo visual odometry, a bundle adjustment with gyroscope and accelerometer terms, and ensembles, including Laura’s ORB-SLAM3 in the calm recordings.
 
 ### 2. The task
 
@@ -14,9 +14,9 @@ The task: estimate where the left camera was, position and orientation, at every
 
 Four stages. Laura and Esteban built the stereo visual odometry front-end and its feature tracks. Varvara’s bundle adjustment solves keyframe poses and 3D points together, and Carles added the gyroscope and the accelerometer into it, with the gyro bias that our own odometry estimates, Esteban’s overnight find. Then we average: two bundle adjustments for positions, four runs for orientations, and Laura’s ORB-SLAM3 stereo joins in the calm recordings, where it agrees with us within 2 mm. Every retained stage was evaluated on all ten training recordings.
 
-### 4. 2.47 → 1.695 mm
+### 4. 2.47 → 1.678 mm
 
-How we got there, on the ten training recordings. The front-end alone: 2.47 millimetres. Bundle adjustment: 2.35. The gyroscope inside the bundle adjustment is the biggest single step, 1.98. The accelerometer 1.89, denser keyframes 1.86, two bundle adjustments on different tracks 1.82, ORB-SLAM3 averaged in the calm recordings 1.71, and the gyro bias estimated by our own odometry 1.695, mostly in the fast recording. Orientation goes from 0.215 to 0.185 degrees.
+How we got there, on the ten training recordings. The front-end alone: 2.47 millimetres. Bundle adjustment: 2.35. The gyroscope inside the bundle adjustment is the biggest single step, 1.98. The accelerometer 1.89, denser keyframes 1.86, two bundle adjustments on different tracks 1.82, ORB-SLAM3 averaged in the calm recordings 1.71, the gyro bias estimated by our own odometry 1.695, mostly in the fast recording, and three ORB-SLAM3 runs averaged instead of one, 1.678. Orientation goes from 0.215 to 0.185 degrees.
 
 ### 5. One optimisation
 
@@ -48,8 +48,8 @@ Honest limits: fast motion is still our largest error, seq10 in training and seq
 
 ### 12. k-close
 
-1.695 millimetres and 0.185 degrees on the training recordings. Thank you.
+1.678 millimetres and 0.185 degrees on the training recordings. Thank you.
 
 ### 13. Reproduce
 
-The final assembly: two bundle adjustments, the position average, the orientation ensemble of four runs, the ORB-SLAM3 agreement gate at 2 millimetres, and the submission builder. ORB-SLAM3 stereo comes from Laura’s runner in WSL.
+The final assembly: two bundle adjustments, the position average, the orientation ensemble of four runs, the average of three ORB-SLAM3 runs, the agreement gate at 2 millimetres, and the submission builder. ORB-SLAM3 stereo comes from Laura’s runner in WSL.

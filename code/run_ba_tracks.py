@@ -19,8 +19,12 @@ from imu_calib import estimate_td_from_traj, gyro_relative_rotations
 
 
 def run_one(seq, a):
-    d = dict(np.load(os.path.join(a.tracks_root, seq, "tracks.npz"), allow_pickle=False))
-    d = {k: d[k] for k in ("K", "baseline", "timestamps", "poses_init", "obs")}
+    raw = dict(np.load(os.path.join(a.tracks_root, seq, "tracks.npz"), allow_pickle=False))
+    d = {k: raw[k] for k in ("K", "baseline", "timestamps", "poses_init", "obs")}
+    if a.relaxed_sigma_factor is not None:   # down-weight observations kept only by a relaxed fast-motion gate
+        if "obs_relaxed" not in raw or len(raw["obs_relaxed"]) != len(d["obs"]):
+            raise ValueError(f"{seq}: --relaxed-sigma-factor needs an obs_relaxed array aligned with obs")
+        d["obs"] = np.c_[d["obs"], np.where(raw["obs_relaxed"] > 0, a.relaxed_sigma_factor, 1.0)]
     ts = load_timestamps(seq)
     valid = (d["poses_init"].shape == (len(ts), 4, 4) and d["timestamps"].shape == ts.shape
              and np.all(np.isfinite(d["timestamps"])) and np.all(np.isfinite(d["poses_init"]))
@@ -70,6 +74,8 @@ def main():
     ap.add_argument("--outlier-px", type=float, default=None)
     ap.add_argument("--sigma-gyro-deg", type=float, default=None, help="per-frame gyro std; enables gyro terms")
     ap.add_argument("--use-bias", action="store_true")
+    ap.add_argument("--relaxed-sigma-factor", type=float, default=None,
+                    help="multiply sigma_px for observations flagged obs_relaxed in tracks.npz (e.g. 2.5)")
     ap.add_argument("--td-ms", type=float, default=None, help="override the estimated time offset (tests only)")
     ap.add_argument("--sigma-acc", type=float, default=None, help="m/s^2; enables motion prior")
     ap.add_argument("--accel", action="store_true", help="add accelerometer preintegration terms (A2)")

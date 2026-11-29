@@ -262,3 +262,61 @@ the gyro terms and in the preintegration. Both BAs rerun on all 20 recordings:
 Orientation unchanged (0.1853°). Test biases 0.022–0.058 °/s, inside the training range. **Adopted as a documented
 exception to the 7/10 rule** (it only changes the fast recording; no reference, no tuned parameter; audited). Submission =
 `hybrid_v8`; v7 kept in `submissions/archive/`. `agree_ensemble.py` default threshold set to 2.0 mm.
+
+## Fast-mode-off tracks (`fast_c`, Esteban's fix 1)
+fast_b front-end with `--set track_fast_gyro_deg_s=1e9 --set track_blur_sharpness_ratio=0 --set track_coast_frames=0`
+(strict re-ID, pyramid 4 and u_right=NaN kept), BA with `--use-bias`:
+
+| | fast_b (bias) | fast_c (bias) |
+|---|---|---|
+| BA mean | 1.839 | 1.813 |
+| seq10 | 5.175 | **4.684** |
+| seq04 | **1.551** | 1.786 |
+| hybrid with ORB gate | v8 1.6950 | v9 1.6949 |
+
+The diagnosis holds (relaxed blur observations pull against the accelerometer in seq10), but fast mode also helps the
+fast parts of seq04, so the net change is zero → **v8 kept**. Choosing fast_c only for "fast" recordings would be a
+calm/fast rule picked after seeing the data (rejected before). Next: per-observation down-weighting instead of removal
+(`run_ba_tracks.py --relaxed-sigma-factor 2.5` with an `obs_relaxed` flag exported by the front-end; factor = 1.25/0.5,
+fixed a priori). The BA path without the flag is bit-identical to before.
+
+
+## 29 Nov 2026 — fixed per-observation sigma x2.5 (overnight obs_relaxed experiment)
+Regenerated fast_b seq01–seq20 from the obs-flags snapshot as `out/esteban_runs/n_fastb_flags`, then ran the local
+bias/accelerometer BA with and without `--relaxed-sigma-factor 2.5` (fixed 1.25/0.5). Old tracks/metrics were unreadable
+(PermissionError), so direct obs/poses_init determinism is unverified. The no-factor hybrid nevertheless reproduces
+`hybrid_v8` byte-for-byte on all 20 sequences. No BA changes imported from Esteban.
+
+| Version | Mean pos (mm) | Mean ori (deg) | Better vs v8 |
+|---|---:|---:|---:|
+| hybrid_v8 / new no-factor control | 1.694996 | 0.1853296 | — |
+| n_hybrid_v9r, fixed sigma x2.5 | 1.693690 | 0.1853296 | 3/10 |
+
+**DO NOT ADOPT.** Mean improves only 0.001306 mm, with 3 better / 4 worse / 3 unchanged. seq10 improves 0.017769 mm,
+seq04 worsens 0.004505 mm. Nonzero changes also occur on near-zero-flag seq01/06/07/08, so the strict confinement
+exception does not hold. Zero-flag outputs are byte-identical; orientation is unchanged. Test poses finite, complete,
+unit quaternions within 5.10e-8, maximum step 11.7913 mm (seq19). All 117 protected-file hashes unchanged; submission
+remains v8. Only ORB stereo r1 was present locally, not r2/r3. Full commands, tables and limitations:
+`out/astra_night/REPORT.md` (including Python/OpenCV environment and direct determinism access failure).
+
+## Three ORB-SLAM3 runs averaged (`hybrid_v10`, adopted as an exception)
+
+Laura provided three fixed ORB-SLAM3 stereo runs for all 20 recordings (branch `data/orbslam3-st3`; here
+`out/orbslam3_st3_r1..r3`). Individually 2.064 / 3.581 / 2.114 mm (r2 fails on seq10, 22.6 mm). All three are
+averaged with no selection (`ensemble.py orbslam3_st3 orbslam3_st3_r1 orbslam3_st3_r2 orbslam3_st3_r3`) and used
+as the gate member instead of the single run: `agree_ensemble.py orbslam3_st3 hybrid_v10 --thresh 2.0 --pos-base ens_pos_v2fb_bias`.
+
+| | hybrid_v8 | hybrid_v10 |
+|---|---:|---:|
+| mean position | 1.6950 mm | **1.6783 mm** |
+| mean orientation | 0.1853° | **0.1850°** |
+| better / worse / equal | | 6 / 3 / 1 |
+
+Worse: seq02 +0.018, seq05 +0.005, seq08 +0.005 mm. The gate decisions are unchanged (seq10, 12, 15, 19 keep
+ours, byte-identical to v8), so r2's seq10 failure does not enter. This misses the 7/10 rule by one recording.
+Astra (read-only audit) recommended adopting it as an explicit exception: averaging realisations of a
+nondeterministic method without selection reduces variance for a reason independent of the scores. The small
+regressions are not turned into a new tolerance. Submission: `hybrid_v10`; v8 archived.
+
+`--relaxed-sigma-factor 2.5` on Esteban's `obs_relaxed` fast_b tracks (overnight, `out/astra_night/REPORT.md`):
+1.6950 → 1.6937 mm, 3/10 better, not adopted.
