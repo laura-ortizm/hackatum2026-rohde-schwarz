@@ -45,10 +45,39 @@ def save_plot(path: Path, positions: np.ndarray) -> None:
         plt.close(fig)
 
 
-def save_tracks(path: Path, data: SequenceData, poses: np.ndarray, obs: np.ndarray, keyframes: dict) -> None:
-    """Write bundle-adjustment input in the layout of code/synth_ba_data.py (obs columns:
-    frame_idx, point_id, u_left, v_left, u_right; u_right is NaN where the right match failed)."""
+def save_tracks(
+    path: Path,
+    data: SequenceData,
+    poses: np.ndarray,
+    obs: np.ndarray,
+    keyframes: dict,
+    obs_relaxed: np.ndarray,
+) -> None:
+    """Write bundle-adjustment input in the layout of code/synth_ba_data.py.
+
+    ``obs`` columns are (frame_idx, point_id, u_left, v_left, u_right). ``u_right`` is NaN
+    where the right match failed. The same rows are stored again as ``obs_frame``,
+    ``obs_point_id``, ``obs_u_left``, ``obs_v_left`` and ``obs_u_right``.
+
+    ``obs_relaxed`` is ``uint8``, one flag per observation, in the same order and with the
+    same length as ``obs`` (and therefore as every ``obs_*`` array). It is 1 when that
+    sighting exists only because a fast-mode relaxation kept the left track, and 0 otherwise:
+
+    * forward-backward error above the calm gate (``track_max_forward_backward_error_px``,
+      0.5 px) and at most the fast gate (``track_fast_fb_error_px``, 1.25 px), or
+    * reprojection error above the calm gate (``track_max_reprojection_px``, 2 px) on a
+      frame where that gate was applied (the wider fast gate, or coast grace, is what kept
+      the point), or
+    * the left track was coasted through blur on this frame.
+
+    Spawns and re-identifications are 0. The flag does not add, drop, or move any
+    observation. A back-end can inflate ``sigma_px`` where the flag is 1; the factor agreed
+    with the bundle adjustment is 2.5 = 1.25/0.5, applied a priori and not tuned per sequence.
+    """
     n = len(poses)
+    relaxed = np.ascontiguousarray(obs_relaxed, dtype=np.uint8)
+    if relaxed.shape != (len(obs),):
+        raise ValueError(f"obs_relaxed length {relaxed.shape[0]} does not match {len(obs)} observations")
     np.savez_compressed(
         path,
         K=data.calibration.camera_matrix,
@@ -61,6 +90,7 @@ def save_tracks(path: Path, data: SequenceData, poses: np.ndarray, obs: np.ndarr
         obs_u_left=obs[:, 2].astype(np.float32),
         obs_v_left=obs[:, 3].astype(np.float32),
         obs_u_right=obs[:, 4].astype(np.float32),
+        obs_relaxed=relaxed,
         **keyframes,
     )
 
@@ -95,7 +125,8 @@ def save_results(
         **keyframes,
     )
     if engine is not None and engine.tracks is not None:
-        save_tracks(directory / "tracks.npz", data, poses, engine.tracks.observations(), keyframes)
+        obs, obs_relaxed = engine.tracks.exported()
+        save_tracks(directory / "tracks.npz", data, poses, obs, keyframes, obs_relaxed)
     positions = poses[:, :3, 3]
     quaternions = Rotation.from_matrix(poses[:, :3, :3]).as_quat()
     # Keep neighboring quaternion signs consistent for readers that interpolate.
