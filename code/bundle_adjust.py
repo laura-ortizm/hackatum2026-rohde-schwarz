@@ -66,7 +66,8 @@ def init_points(obs, T, K, b):
 
 class StereoBA:
     def __init__(self, K, b, t_ms, obs, *, sigma_px=0.5, huber=1.0, gyro_dR=None, sigma_gyro_deg=None,
-                 sigma_acc=None, fixed=(0,), imu_pre=None, sigma_ba=0.3, g_norm=None, sigma_gnorm=0.005):
+                 sigma_acc=None, fixed=(0,), imu_pre=None, sigma_ba=0.3, g_norm=None, sigma_gnorm=0.005,
+                 white=None):
         self.K, self.b = K, float(b)
         self.t = np.asarray(t_ms) * 1e-3
         self.N = len(t_ms)
@@ -77,6 +78,7 @@ class StereoBA:
         self.point_ids, self.pid = np.unique(obs[:, 1].astype(int), return_inverse=True)
         self.P = len(self.point_ids)
         self.sigma_px, self.huber = sigma_px, huber
+        self.white = None if white is None else np.asarray(white, float)
         self.gyro = None
         if gyro_dR is not None and sigma_gyro_deg is not None:
             self.gyro_ok = np.all(np.isfinite(gyro_dR), axis=1)        # NaN row = no IMU coverage
@@ -115,16 +117,29 @@ class StereoBA:
         x, y, z = Xc[:, 0], Xc[:, 1], Xc[:, 2]
         K, b, s = self.K, self.b, self.sigma_px
         pred = np.c_[K[0, 0] * x / z + K[0, 2], K[1, 1] * y / z + K[1, 2], K[0, 0] * (x - b) / z + K[0, 2]]
-        r = (pred - self.obs_filled) / s
-        r[~self.has_right, 2] = 0.0
-        if not jac:
-            return r, z
-        Jp = np.zeros((len(x), 3, 3))
-        Jp[:, 0, 0] = K[0, 0] / z; Jp[:, 0, 2] = -K[0, 0] * x / z**2
-        Jp[:, 1, 1] = K[1, 1] / z; Jp[:, 1, 2] = -K[1, 1] * y / z**2
-        Jp[:, 2, 0] = K[0, 0] / z; Jp[:, 2, 2] = -K[0, 0] * (x - b) / z**2
-        Jp /= s
-        Jp[~self.has_right, 2, :] = 0.0
+        if self.white is None:
+            r = (pred - self.obs_filled) / s
+            r[~self.has_right, 2] = 0.0
+            if not jac:
+                return r, z
+            Jp = np.zeros((len(x), 3, 3))
+            Jp[:, 0, 0] = K[0, 0] / z; Jp[:, 0, 2] = -K[0, 0] * x / z**2
+            Jp[:, 1, 1] = K[1, 1] / z; Jp[:, 1, 2] = -K[1, 1] * y / z**2
+            Jp[:, 2, 0] = K[0, 0] / z; Jp[:, 2, 2] = -K[0, 0] * (x - b) / z**2
+            Jp /= s
+            Jp[~self.has_right, 2, :] = 0.0
+        else:
+            raw = pred - self.obs_filled
+            r = np.einsum("mij,mj->mi", self.white, raw)
+            r[~self.has_right, 2] = 0.0
+            if not jac:
+                return r, z
+            Jp = np.zeros((len(x), 3, 3))
+            Jp[:, 0, 0] = K[0, 0] / z; Jp[:, 0, 2] = -K[0, 0] * x / z**2
+            Jp[:, 1, 1] = K[1, 1] / z; Jp[:, 1, 2] = -K[1, 1] * y / z**2
+            Jp[:, 2, 0] = K[0, 0] / z; Jp[:, 2, 2] = -K[0, 0] * (x - b) / z**2
+            Jp = np.einsum("mij,mjk->mik", self.white, Jp)
+            Jp[~self.has_right, 2, :] = 0.0
         RkT = np.transpose(Rk, (0, 2, 1))
         J_pose = np.concatenate([Jp @ skew(Xc), -Jp @ RkT], axis=2)  # (M,3,6) wrt (dtheta, dt)
         J_pt = Jp @ RkT                                               # (M,3,3)
@@ -353,11 +368,11 @@ class StereoBA:
         return np.linalg.norm(r * self.sigma_px, axis=1), z
 
 
-def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15):
+def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15, white=None):
     """Refine one pose with points fixed (iterative stereo PnP): LM + Huber IRLS, keeps the
     last pose that lowered the robust cost; returns T0 unchanged if nothing improves."""
     o = np.c_[np.zeros(len(X)), np.arange(len(X)), obs_uvu]
-    ba = StereoBA(K, b, [0.0], o, sigma_px=sigma_px, huber=huber, fixed=())
+    ba = StereoBA(K, b, [0.0], o, sigma_px=sigma_px, huber=huber, fixed=(), white=white)
     Rm = T0[None, :3, :3].copy(); t = T0[None, :3, 3].copy()
     cost = ba.cost(Rm, t, X)
     if not np.isfinite(cost):
@@ -387,7 +402,8 @@ def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15):
 
 
 def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier_px=None,
-           gyro_dR=None, sigma_gyro_deg=None, sigma_acc=None, max_iter=30, verbose=False, imu=None):
+           gyro_dR=None, sigma_gyro_deg=None, sigma_acc=None, max_iter=30, verbose=False, imu=None,
+           aniso_blur=None, aniso_gate=2.0, aniso_mode="track"):
     """imu: None, or dict(seq=..., td_ms=..., sigma_a=..., sigma_ba=...) to add accelerometer terms (A2);
     alternatively dict(pre=<list from imu_preint.preintegrate over the keyframes>, g0=(3,), ...) for tests."""
     """BA on an npz-like dict. Returns T (N,4,4) for ALL frames and an info dict."""
@@ -402,20 +418,22 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
     bad_r = ~(np.isfinite(obs[:, 4]) & ((obs[:, 2] - obs[:, 4]) > MIN_DISP))
     obs[bad_r, 4] = np.nan
 
-    def filter_tracks(o, min_frames):
+    def filter_tracks(o, min_frames, side=None):
         """Keep points seen in >= min_frames distinct frames and with >= 1 valid stereo observation."""
         while True:
             if len(o) == 0:
-                return o
+                return (o, side) if side is not None else o
             key = np.unique(o[:, :2].astype(int), axis=0)          # distinct (frame, point)
             nfr = np.bincount(key[:, 1], minlength=int(o[:, 1].max()) + 1)
             has_st = np.zeros_like(nfr, bool); has_st[o[np.isfinite(o[:, 4]), 1].astype(int)] = True
             keep = (nfr[o[:, 1].astype(int)] >= min_frames) & has_st[o[:, 1].astype(int)]
             if keep.all():
-                return o
+                return (o, side) if side is not None else o
             o = o[keep]
+            if side is not None:
+                side = side[keep]
             if len(o) == 0:
-                return o
+                return (o, side) if side is not None else o
 
     obs = filter_tracks(obs, max(min_track, 2))
     if len(obs) == 0:
@@ -426,9 +444,20 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
         kf = np.r_[kf, N - 1]
     is_kf = np.zeros(N, bool); is_kf[kf] = True
     remap = -np.ones(N, int); remap[kf] = np.arange(len(kf))
-    obs_ba = obs[is_kf[obs[:, 0].astype(int)]].copy()
+    white_all = None
+    if aniso_blur is not None:
+        from aniso_blur import measurement_white
+        white_all = measurement_white(obs, K, sigma_px, aniso_blur, aniso_gate, gyro_dR=gyro_dR, mode=aniso_mode)
+        # fraction of observations whose along-track variance exceeds the isotropic one
+        info["aniso_frac"] = float(np.mean(white_all[:, 0, 0] < 0.99 / sigma_px))
+    kf_rows = is_kf[obs[:, 0].astype(int)]
+    obs_ba = obs[kf_rows].copy()
+    white_ba = None if white_all is None else white_all[kf_rows]
     obs_ba[:, 0] = remap[obs_ba[:, 0].astype(int)]
-    obs_ba = filter_tracks(obs_ba, 2)
+    if white_ba is None:
+        obs_ba = filter_tracks(obs_ba, 2)
+    else:
+        obs_ba, white_ba = filter_tracks(obs_ba, 2, white_ba)
     if len(obs_ba) == 0:
         raise ValueError("no keyframe observations left after filtering")
 
@@ -451,7 +480,7 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
         gyro_kf = np.array(rows)
         sg = sigma_gyro_deg * np.sqrt(np.diff(kf))          # random-walk growth over each span
     kw = dict(sigma_px=sigma_px, huber=huber, gyro_dR=gyro_kf, sigma_gyro_deg=sg,
-              sigma_acc=sigma_acc if use_acc else None)
+              sigma_acc=sigma_acc if use_acc else None, white=white_ba)
     nobs_kf = np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf))
     info["frames_without_obs"] = int((nobs_kf == 0).sum())
     # gauge: fix the best-observed keyframe (a poorly observed anchor drags the whole solution)
@@ -486,9 +515,14 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
         keep = (err < outlier_px) & (z > MIN_Z)
         info["removed_obs"] = int((~keep).sum())
         old = dict(zip(ba.point_ids, X))
-        obs_ba2 = filter_tracks(obs_ba[keep], 2)
+        if white_ba is None:
+            obs_ba2 = filter_tracks(obs_ba[keep], 2)
+            white2 = None
+        else:
+            obs_ba2, white2 = filter_tracks(obs_ba[keep], 2, white_ba[keep])
         if len(obs_ba2) > 0:  # otherwise keep the first-pass solution
             obs_ba = obs_ba2
+            kw["white"] = white2
             kw["fixed"] = (int(np.argmax(np.bincount(obs_ba[:, 0].astype(int), minlength=len(kf)))),)
             ba = StereoBA(K, b, t[kf], obs_ba, **kw)
             X0 = np.array([old[p] for p in ba.point_ids])
@@ -513,11 +547,13 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
         for k in np.where(~is_kf)[0]:
             kprev = kf[kf < k].max()
             T_guess = T[kprev] @ np.linalg.inv(T_init[kprev]) @ T_init[k]
-            o = obs[f_all == k]
+            rows = np.where(f_all == k)[0]
+            o = obs[rows]
             sel = np.array([int(p) in pt for p in o[:, 1]], bool) if len(o) else np.zeros(0, bool)
             if sel.sum() >= 6:
                 Xk = X[[pt[int(p)] for p in o[sel, 1]]]
-                T[k] = motion_only(K, b, T_guess, Xk, o[sel, 2:5], sigma_px, huber)
+                w = None if white_all is None else white_all[rows][sel]
+                T[k] = motion_only(K, b, T_guess, Xk, o[sel, 2:5], sigma_px, huber, white=w)
             else:
                 T[k] = T_guess
     info.update(seconds=round(time.time() - t0, 1), n_obs=len(obs_ba), n_points=ba.P)
