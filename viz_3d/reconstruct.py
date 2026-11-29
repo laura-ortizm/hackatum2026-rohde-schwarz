@@ -59,9 +59,9 @@ PREFERRED_METHODS = (
     "esteban_v2",
 )
 
-MIN_DEPTH_M = 0.28
-MAX_DEPTH_M = 2.2
-NEAR_RIG_M = 1.7
+MIN_DEPTH_M = 0.20
+MAX_DEPTH_M = 1.15
+NEAR_RIG_M = 1.25
 TARGET_KEYFRAMES = 32
 VO_DRIVER = r"""
 import sys

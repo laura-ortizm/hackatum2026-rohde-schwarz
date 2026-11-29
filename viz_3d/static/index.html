@@ -3,89 +3,69 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>TumTumSahur · 6DOF Stereo-Inertial</title>
+  <title>TumTumSahur · 6DOF</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
   <header class="top">
-    <div class="brand">
-      <span class="mark" aria-hidden="true"></span>
-      <div>
-        <strong>TumTumSahur</strong>
-        <em>HackaTUM 2026 · 6DOF stereo-inertial</em>
+    <div class="brand">TumTumSahur · 6DOF</div>
+    <select id="sequence" aria-label="Sequence"></select>
+    <div id="metric" class="metric"></div>
+    <div class="spacer"></div>
+    <button id="upload-open" type="button" class="quiet">+ Upload</button>
+    <div class="pop-wrap">
+      <button id="gear" type="button" class="icon" aria-label="Settings">⚙</button>
+      <div id="gear-pop" class="popover" hidden>
+        <label>Trajectory
+          <select id="method"></select>
+        </label>
+        <button id="rerun" type="button" class="quiet">Re-run pipeline</button>
       </div>
     </div>
-    <label class="field">Sequence
-      <select id="sequence"></select>
-    </label>
-    <label class="field">Trajectory
-      <select id="method"></select>
-    </label>
-    <button id="load" type="button">Load</button>
-    <button id="rerun" type="button" class="ghost">Re-run pipeline</button>
-    <button id="upload-open" type="button" class="ghost">Upload sequence</button>
-    <div id="status" class="status">Select a sequence</div>
   </header>
 
   <main class="stage" id="stage">
     <section class="pane pov" id="pov-pane">
       <video id="video" playsinline muted preload="auto"></video>
       <canvas id="overlay"></canvas>
-      <div class="pane-label">Camera POV</div>
       <div class="hud" id="hud">
-        <div class="hud-title" id="hud-title">—</div>
-        <div class="hud-grid">
-          <span>t</span><b id="hud-t">—</b>
-          <span>frame</span><b id="hud-frame">—</b>
-          <span>ω</span><b id="hud-ang">—</b>
-          <span>v</span><b id="hud-lin">—</b>
-          <span>pos</span><b id="hud-pos">—</b>
-          <span>ori</span><b id="hud-ori">—</b>
-        </div>
-        <div class="hud-mean" id="hud-mean"></div>
+        <span id="hud-frame">—</span>
+        <span id="hud-ang">—</span>
+        <span id="hud-pos"></span>
       </div>
     </section>
     <div class="splitter" id="splitter" role="separator" aria-orientation="vertical"></div>
     <section class="pane view" id="view-pane">
       <canvas id="view3d"></canvas>
-      <div class="pane-label">External 3D · gravity up</div>
       <div class="cam-bar">
         <button type="button" data-cam="orbit" class="on">Orbit</button>
-        <button type="button" data-cam="follow">Follow paddle</button>
-        <button type="button" data-cam="top">Top</button>
+        <button type="button" data-cam="follow">Follow</button>
         <button type="button" data-cam="front">Front</button>
         <button type="button" data-cam="side">Side</button>
-        <button type="button" data-cam="reset">Reset</button>
-      </div>
-      <div class="cloud-bar">
-        <label>Point <input id="point-size" type="range" min="0.6" max="6" step="0.1" value="2.2" /></label>
-        <button type="button" id="sweep" class="chip">Full scan</button>
-        <div class="axes-legend"><i class="x"></i>X <i class="y"></i>Y <i class="z"></i>Z</div>
+        <button type="button" data-cam="top">Top</button>
       </div>
     </section>
   </main>
 
   <footer class="transport">
-    <button id="play" type="button" class="play" aria-label="Play">Play</button>
-    <button id="step-back" type="button" aria-label="Previous frame">−1</button>
-    <button id="step-fwd" type="button" aria-label="Next frame">+1</button>
-    <input id="scrub" type="range" min="0" max="1" value="0" step="1" />
-    <span id="clock" class="clock">0.00 s</span>
-    <div class="speeds" id="speeds">
-      <button type="button" data-speed="0.25">0.25×</button>
-      <button type="button" data-speed="0.5">0.5×</button>
-      <button type="button" data-speed="1" class="on">1×</button>
-      <button type="button" data-speed="2">2×</button>
-    </div>
-    <button id="loop" type="button" class="chip on">Loop</button>
-    <div class="toggles">
-      <button type="button" id="tog-tracks" class="chip on">Tracks</button>
-      <button type="button" id="tog-cross" class="chip on">Crosshair</button>
-      <button type="button" id="tog-gt" class="chip on">Ground truth</button>
-      <button type="button" id="tog-err" class="chip on">Error link</button>
-      <button type="button" id="tog-trail" class="chip on">Trail</button>
-      <button type="button" id="tog-frustum" class="chip on">Frustum</button>
-      <button type="button" id="tog-body" class="chip">Mannequin</button>
+    <button id="play" type="button" class="play" aria-label="Play"></button>
+    <input id="scrub" type="range" min="0" max="1" value="0" step="1" aria-label="Timeline" />
+    <span id="clock" class="clock">0.0 / 0.0</span>
+    <button id="speed" type="button" class="quiet">1×</button>
+    <div class="pop-wrap">
+      <button id="layers" type="button" class="quiet">Layers</button>
+      <div id="layers-pop" class="popover layers" hidden>
+        <button type="button" id="tog-gt" class="chip on">Ground truth</button>
+        <button type="button" id="tog-frustum" class="chip on">Frustum</button>
+        <button type="button" id="tog-tracks" class="chip">Tracks</button>
+        <button type="button" id="tog-cloud" class="chip">Point cloud</button>
+        <label class="size">Size
+          <input id="point-size" type="range" min="0.002" max="0.015" step="0.001" value="0.01" />
+        </label>
+        <button type="button" id="sweep" class="chip">Live sweep</button>
+        <button type="button" id="tog-body" class="chip on">Mannequin</button>
+        <button type="button" id="tog-trail" class="chip on">Trail</button>
+      </div>
     </div>
   </footer>
 
@@ -104,8 +84,8 @@
         <input id="local-name" type="text" placeholder="seq21" spellcheck="false" />
       </label>
       <footer>
-        <button type="button" id="upload-cancel" class="ghost">Cancel</button>
-        <button type="submit" id="upload-run">Run tracking &amp; 3D reconstruction</button>
+        <button type="button" id="upload-cancel" class="quiet">Cancel</button>
+        <button type="submit">Run tracking &amp; 3D reconstruction</button>
       </footer>
     </form>
   </dialog>
