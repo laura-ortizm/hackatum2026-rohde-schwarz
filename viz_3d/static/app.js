@@ -15,8 +15,8 @@ const state = {
   showError: false,
   showTrail: true,
   showFrustum: true,
-  showCloud: false,
-  showBody: true,
+  showCloud: true,
+  showBody: false,
   sweep: false,
   pointSize: 0.01,
   job: null,
@@ -389,6 +389,10 @@ function loadCloud(buffer, scene) {
       "#include <begin_vertex>\nvKeep = (uSweep < 0.5 || aTime <= uTime) ? 1.0 : 0.0;",
     )
     shader.fragmentShader = `varying float vKeep;\n${shader.fragmentShader}`
+    shader.vertexShader = shader.vertexShader.replace(
+      "if ( isPerspective ) gl_PointSize *= ( scale / - mvPosition.z );",
+      "if ( isPerspective ) gl_PointSize *= ( scale / - mvPosition.z );\ngl_PointSize = max(gl_PointSize, 2.0);",
+    )
     shader.fragmentShader = shader.fragmentShader.replace(
       "#include <clipping_planes_fragment>",
       "#include <clipping_planes_fragment>\nif (vKeep < 0.5) discard;",
@@ -872,7 +876,7 @@ function fillMethods() {
 
 $("sequence").addEventListener("change", () => {
   fillMethods()
-  loadCurrent().catch((error) => { $("metric").textContent = error.message })
+  loadCurrent().catch((error) => { $("metric").textContent = error?.message || "The request failed." })
 })
 
 function closePops() {
@@ -921,36 +925,56 @@ function hideProgress() {
 }
 
 const phaseOrder = ["validate", "vo", "ba", "reconstruct", "encode", "done"]
+function messageFrom(payload, fallback) {
+  const detail = payload?.detail ?? payload?.error ?? payload?.message
+  if (Array.isArray(detail)) {
+    return detail.map((item) => item?.msg || item?.message || String(item)).join("; ")
+  }
+  if (detail && typeof detail === "object") return JSON.stringify(detail)
+  if (typeof detail === "string" && detail.trim()) return detail.split("\n")[0]
+  if (typeof fallback === "string" && fallback.trim()) return fallback.trim().slice(0, 400)
+  return "The request failed."
+}
+
+async function readBody(response) {
+  const text = await response.text()
+  if (!text) return { json: null, text: "" }
+  try {
+    return { json: JSON.parse(text), text }
+  } catch {
+    return { json: null, text }
+  }
+}
+
 function paintJob(job) {
-  $("bar").style.width = `${job.percent || 0}%`
-  $("progress-log").textContent = (job.logs || []).slice(-8).join("\n")
-  const index = phaseOrder.indexOf(job.phase)
+  const percent = Number(job?.percent)
+  $("bar").style.width = `${Number.isFinite(percent) ? percent : 0}%`
+  const logs = Array.isArray(job?.logs) ? job.logs.slice(-8).join("\n") : ""
+  $("progress-log").textContent = job?.error ? String(job.error).split("\n").slice(-8).join("\n") : logs
+  const index = phaseOrder.indexOf(job?.phase)
   document.querySelectorAll("#phases li").forEach((item) => {
     const itemIndex = phaseOrder.indexOf(item.dataset.phase)
     item.classList.toggle("done", index > itemIndex)
-    item.classList.toggle("active", job.phase === item.dataset.phase)
+    item.classList.toggle("active", job?.phase === item.dataset.phase)
   })
-  if (job.error) $("progress-log").textContent = job.error
 }
 
 async function watchJob(job) {
-  showProgress(job.sequence || "Reconstruction")
+  const id = job?.id
+  if (!id) throw new Error(messageFrom(job, "The server did not return a job id."))
+  showProgress(job?.sequence || id)
   paintJob(job)
-  await new Promise((resolve) => {
-    const source = new EventSource(`/api/jobs/${job.id}/events`)
-    source.onmessage = (event) => {
-      const payload = JSON.parse(event.data)
-      paintJob(payload)
-      if (payload.done) {
-        source.close()
-        resolve(payload)
-      }
-    }
-    source.onerror = () => {
-      source.close()
-      resolve(job)
-    }
-  })
+  let latest = job
+  for (let attempt = 0; attempt < 4000; attempt += 1) {
+    const response = await fetch(`/api/jobs/${id}`)
+    const body = await readBody(response)
+    if (!response.ok) throw new Error(messageFrom(body.json, body.text || `Job status failed (${response.status}).`))
+    latest = body.json || latest
+    paintJob(latest)
+    if (latest?.done) return latest
+    await new Promise((resolve) => setTimeout(resolve, 400))
+  }
+  throw new Error("The reconstruction timed out.")
 }
 
 async function startJob(body) {
@@ -959,13 +983,15 @@ async function startJob(body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   })
-  const job = await response.json()
-  if (!response.ok) throw new Error(job.detail || "Could not start the job")
-  const finished = await watchJob(job)
+  const parsed = await readBody(response)
+  if (!response.ok) throw new Error(messageFrom(parsed.json, parsed.text || `Could not start the job (${response.status}).`))
+  const finished = await watchJob(parsed.json)
   hideProgress()
-  if (finished.error) throw new Error(finished.error.split("\n")[0])
-  await refreshCatalog(finished.sequence)
-  await loadSequence(finished.sequence)
+  if (finished?.error) throw new Error(String(finished.error).split("\n")[0])
+  const sequence = finished?.sequence
+  if (!sequence) throw new Error("The job finished without a sequence id.")
+  await refreshCatalog(sequence)
+  await loadSequence(sequence)
 }
 
 $("rerun").addEventListener("click", async () => {
@@ -976,7 +1002,7 @@ $("rerun").addEventListener("click", async () => {
     await startJob({ sequence: id, mode: "rerun", method: $("method").value || "auto" })
   } catch (error) {
     hideProgress()
-    $("metric").textContent = error.message
+    $("metric").textContent = error?.message || "The request failed."
   }
 })
 
@@ -1016,20 +1042,22 @@ $("upload-form").addEventListener("submit", async (event) => {
       if (name) form.append("name", name)
       form.append("mode", "rerun")
       const response = await fetch("/api/upload", { method: "POST", body: form })
-      const job = await response.json()
-      if (!response.ok) throw new Error(job.detail || "Upload failed")
-      const finished = await watchJob(job)
+      const parsed = await readBody(response)
+      if (!response.ok) throw new Error(messageFrom(parsed.json, parsed.text || `Upload failed (${response.status}).`))
+      const finished = await watchJob(parsed.json)
       hideProgress()
-      if (finished.error) throw new Error(finished.error.split("\n")[0])
-      await refreshCatalog(finished.sequence)
-      await loadSequence(finished.sequence)
+      if (finished?.error) throw new Error(String(finished.error).split("\n")[0])
+      const sequence = finished?.sequence
+      if (!sequence) throw new Error("The upload finished without a sequence id.")
+      await refreshCatalog(sequence)
+      await loadSequence(sequence)
       return
     }
     if (!path) throw new Error("Drop a zip or paste a folder path")
     await startJob({ path, name: name || undefined, mode: "rerun", method: "auto" })
   } catch (error) {
     hideProgress()
-    $("metric").textContent = error.message
+    $("metric").textContent = error?.message || "The request failed."
   }
 })
 
@@ -1050,6 +1078,6 @@ refreshCatalog().then(() => {
   if (preferred) {
     $("sequence").value = preferred.id
     fillMethods()
-    loadSequence(preferred.id).catch((error) => { $("metric").textContent = error.message })
+    loadSequence(preferred.id).catch((error) => { $("metric").textContent = error?.message || "The request failed." })
   }
-}).catch((error) => { $("metric").textContent = error.message })
+}).catch((error) => { $("metric").textContent = error?.message || "The request failed." })

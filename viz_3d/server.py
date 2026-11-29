@@ -11,13 +11,14 @@ import asyncio
 import json
 import re
 import shutil
+import zipfile
 import sys
 import threading
 import traceback
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -28,6 +29,18 @@ import reconstruct as rec  # noqa: E402
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,63}$")
 app = FastAPI(title="TumTumSahur 6DOF viewer")
+
+
+def _error_text(detail) -> str:
+    if isinstance(detail, list):
+        return "; ".join(item.get("msg", str(item)) if isinstance(item, dict) else str(item) for item in detail)
+    return str(detail)
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
+    text = _error_text(exc.detail)
+    return JSONResponse(status_code=exc.status_code, content={"detail": text, "error": text})
 JOBS: dict[str, "Job"] = {}
 BUSY = threading.Lock()
 
