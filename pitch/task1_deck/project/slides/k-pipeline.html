@@ -1,0 +1,21 @@
+<section id="k-pipeline">
+<svg class="bg" viewBox="0 0 1920 1080" width="1920" height="1080" aria-label="Background chevrons"><polygon points="1180,0 1500,0 1940,540 1500,1080 1180,1080 1620,540" fill="#00306A"/><polygon points="1520,0 1720,0 2160,540 1720,1080 1520,1080 1960,540" fill="#003870"/></svg>
+<h2 class="t">Our pipeline</h2>
+<div class="pipe" style="margin-top:40px">
+<div class="node d1"><p class="s">Stereo VO</p><p class="m">Laura · Esteban</p></div>
+<p class="arr">→</p>
+<div class="node d2"><p class="s">Bundle adjustment</p><p class="m">Varvara</p></div>
+<p class="arr">→</p>
+<div class="node d3"><p class="s">Ensembles</p><p class="m">Varvara · Carles</p></div>
+<p class="arr">→</p>
+<div class="node c d4"><p class="s">Submission</p><p class="m">hybrid_v8</p></div>
+<div></div>
+<div></div>
+<div class="col" style="gap:8px"><p class="up">↑</p><div class="node d3"><p class="s">IMU</p><p class="m">Carles</p></div></div>
+<div></div>
+<div class="col" style="gap:8px"><p class="up">↑</p><div class="node d4"><p class="s">ORB-SLAM3</p><p class="m">Laura · calm only</p></div></div>
+<div></div>
+<div></div>
+</div>
+<aside>Four stages. Laura and Esteban built the stereo visual odometry front-end and its feature tracks. Varvara’s bundle adjustment solves keyframe poses and 3D points together, and Carles added the gyroscope and the accelerometer into it, with the gyro bias that our own odometry estimates, Esteban’s overnight find. Then we average: two bundle adjustments for positions, four runs for orientations, and Laura’s ORB-SLAM3 stereo joins in the calm recordings, where it agrees with us within 2 mm. Every retained stage was evaluated on all ten training recordings.</aside>
+</section>

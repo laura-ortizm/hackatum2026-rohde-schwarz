@@ -1,0 +1,17 @@
+<section id="d-sensors">
+<svg class="bg" viewBox="0 0 1920 1080" width="1920" height="1080" aria-label="Background chevrons"><polygon points="1180,0 1500,0 1940,540 1500,1080 1180,1080 1620,540" fill="#00306A"/><polygon points="1520,0 1720,0 2160,540 1720,1080 1520,1080 1960,540" fill="#003870"/></svg>
+<h2 class="t">Radar + pose</h2>
+<div class="flow" style="gap:36px; margin-top:16px">
+<div class="col" style="gap:20px; width:420px">
+<div class="node d1"><p class="s">Radar</p><p class="m">3–10 GHz pulses</p></div>
+<div class="node d2"><p class="s">Stereo camera</p><p class="m">pose · photo · 3D</p></div>
+<div class="node d3"><p class="s">IMU</p><p class="m">fast hand motion</p></div>
+</div>
+<p class="arr">→</p>
+<div class="node d4" style="width:420px"><p class="s">Synthetic aperture</p><p class="m">hundreds of shots add up</p></div>
+<p class="arr">→</p>
+<div class="node c d5" style="width:420px"><p class="s">Moisture map</p><p class="m">on the wall photo</p></div>
+</div>
+<p class="m push">from the radar: phase-stable raw echoes · shared timestamps · calibrated extrinsics</p>
+<aside>Each sensor has one job. The radar, the organisers’ 3 to 10 GHz pulse prototype, sees inside: water has a permittivity of about 60 to 80 against 2 to 8 for dry materials. The stereo camera knows where the radar was for every shot, which is our Task 1 tracking, and gives the photo and 3D shape of the wall. The IMU bridges fast hand motion. Hundreds of shots then add up into one image. For that we need phase-stable raw echoes, shared timestamps and calibrated extrinsics.</aside>
+</section>

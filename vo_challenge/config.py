@@ -91,6 +91,49 @@ class StereoVOConfig:
     # Number of stereo triangulations a track's world point averages before older ones start fading.
     track_point_memory: float = 10.0
 
+    # KLT used only by the exported tracks. Level 4 (one above the pose tracker) is the
+    # measured setting; 0 would reuse lk_levels.
+    track_lk_window: int = 0
+    track_lk_levels: int = 4
+    track_fast_min_eig: float = 1e-5
+    # The gyro seed is the rotation-only guess. On seq10 the camera–IMU offset makes it
+    # slightly worse than letting the pyramid search, so the exported tracks leave it off.
+    track_use_gyro_init: bool = False
+
+    # Fast or blurry frames: keep the point id alive instead of cutting it.
+    # Angular rate is the gyro rotation of this frame scaled by 30 fps.
+    # Sharpness is the raw (pre-CLAHE) Laplacian variance against its recent median.
+    track_fast_gyro_deg_s: float = 18.0
+    track_blur_sharpness_ratio: float = 0.65
+    track_fast_fb_error_px: float = 1.25
+    track_fast_reproj_px: float = 6.0
+    # Right-eye gate stays at the calm value: a loose disparity is a bad depth, and a failed
+    # right match already keeps the track (u_right NaN) for the bundle adjustment.
+    track_fast_right_shift_px: float = 1.5
+    # Below this NCC the right pixel is dropped (u_right NaN) but the left track stays alive.
+    # 0 disables the check. The pose estimator does not use this gate.
+    track_min_right_ncc: float = 0.45
+
+    # Lost landmarks are matched back to their old point id (strict NCC + stereo depth).
+    track_reid: bool = True
+    # Short memory and a tight gate: a wrong id becomes a consistent outlier the Huber loss will not drop.
+    track_reid_memory_frames: int = 12
+    track_reid_radius_px: float = 3.0
+    track_reid_fast_radius_px: float = 5.0
+    track_reid_min_ncc: float = 0.96
+    track_reid_peak_gap: float = 0.08
+    track_reid_max_disp_px: float = 0.75
+    track_reid_min_weight: float = 3.0
+    track_reid_grace_frames: int = 0
+    track_reid_max_landmarks: int = 500
+    track_reid_separation_px: float = 4.0
+    track_patch_radius: int = 5
+    # On a fast frame, a failed KLT may still sit on the same patch. Coast it for a few frames.
+    track_coast_frames: int = 2
+    track_coast_radius_px: float = 8.0
+    track_coast_min_ncc: float = 0.80
+    track_coast_grace_frames: int = 1
+
     @classmethod
     def from_overrides(cls, overrides: dict[str, str]) -> "StereoVOConfig":
         """Build a config from string values such as those passed with --set key=value."""
