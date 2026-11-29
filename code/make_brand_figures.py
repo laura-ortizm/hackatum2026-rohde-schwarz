@@ -46,13 +46,14 @@ def errs(method):
     return np.array(P), np.array(O)
 
 
-FINAL = "hybrid_v8"
+FINAL = "hybrid_v10"
 
 # progress (positions)
 steps = [("Visual odometry", "esteban_v2"), ("+ bundle adjustment", "hybrid_v1"), ("+ gyroscope", "hybrid_v2"),
          ("+ accelerometer", "hybrid_v4"), ("+ keyframes every 2nd frame", "hybrid_v5"),
          ("+ two track sets", "hybrid_v6"), ("+ ORB-SLAM3 (calm recordings)", "hybrid_v7"),
-         ("+ gyro bias from our VO", FINAL)]
+         ("+ gyro bias from our VO", "hybrid_v8"),
+         ("+ three ORB-SLAM3 runs averaged", FINAL)]
 pos = [errs(m)[0].mean() for _, m in steps]
 fig, ax = plt.subplots(figsize=(12, 6.6))
 y = np.arange(len(steps))[::-1]

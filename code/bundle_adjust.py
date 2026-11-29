@@ -77,6 +77,10 @@ class StereoBA:
         self.point_ids, self.pid = np.unique(obs[:, 1].astype(int), return_inverse=True)
         self.P = len(self.point_ids)
         self.sigma_px, self.huber = sigma_px, huber
+        # optional 6th obs column: per-observation multiplier of sigma_px (e.g. observations kept only by a
+        # relaxed fast-motion gate); absent = 1 for every observation, i.e. the original behaviour
+        mult = obs[:, 5] if obs.shape[1] > 5 else np.ones(len(obs))
+        self.s_obs = sigma_px * np.asarray(mult, float)
         self.gyro = None
         if gyro_dR is not None and sigma_gyro_deg is not None:
             self.gyro_ok = np.all(np.isfinite(gyro_dR), axis=1)        # NaN row = no IMU coverage
@@ -113,7 +117,7 @@ class StereoBA:
         Rk = Rm[self.f]
         Xc = np.einsum("mji,mj->mi", Rk, X[self.pid] - t[self.f])
         x, y, z = Xc[:, 0], Xc[:, 1], Xc[:, 2]
-        K, b, s = self.K, self.b, self.sigma_px
+        K, b, s = self.K, self.b, self.s_obs[:, None]
         pred = np.c_[K[0, 0] * x / z + K[0, 2], K[1, 1] * y / z + K[1, 2], K[0, 0] * (x - b) / z + K[0, 2]]
         r = (pred - self.obs_filled) / s
         r[~self.has_right, 2] = 0.0
@@ -123,7 +127,7 @@ class StereoBA:
         Jp[:, 0, 0] = K[0, 0] / z; Jp[:, 0, 2] = -K[0, 0] * x / z**2
         Jp[:, 1, 1] = K[1, 1] / z; Jp[:, 1, 2] = -K[1, 1] * y / z**2
         Jp[:, 2, 0] = K[0, 0] / z; Jp[:, 2, 2] = -K[0, 0] * (x - b) / z**2
-        Jp /= s
+        Jp /= s[:, :, None]
         Jp[~self.has_right, 2, :] = 0.0
         RkT = np.transpose(Rk, (0, 2, 1))
         J_pose = np.concatenate([Jp @ skew(Xc), -Jp @ RkT], axis=2)  # (M,3,6) wrt (dtheta, dt)
@@ -350,13 +354,16 @@ class StereoBA:
 
     def reprojection_errors(self, T, X):
         r, z = self._reproj(T[:, :3, :3], T[:, :3, 3], X, jac=False)
-        return np.linalg.norm(r * self.sigma_px, axis=1), z
+        return np.linalg.norm(r * self.s_obs[:, None], axis=1), z
 
 
-def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15):
+def motion_only(K, b, T0, X, obs_uvu, sigma_px=0.5, huber=1.0, iters=15, mult=None):
     """Refine one pose with points fixed (iterative stereo PnP): LM + Huber IRLS, keeps the
-    last pose that lowered the robust cost; returns T0 unchanged if nothing improves."""
+    last pose that lowered the robust cost; returns T0 unchanged if nothing improves.
+    mult: optional per-observation multiplier of sigma_px."""
     o = np.c_[np.zeros(len(X)), np.arange(len(X)), obs_uvu]
+    if mult is not None:
+        o = np.c_[o, mult]
     ba = StereoBA(K, b, [0.0], o, sigma_px=sigma_px, huber=huber, fixed=())
     Rm = T0[None, :3, :3].copy(); t = T0[None, :3, 3].copy()
     cost = ba.cost(Rm, t, X)
@@ -517,7 +524,8 @@ def run_ba(d, *, keyframe_every=1, min_track=2, sigma_px=0.5, huber=1.0, outlier
             sel = np.array([int(p) in pt for p in o[:, 1]], bool) if len(o) else np.zeros(0, bool)
             if sel.sum() >= 6:
                 Xk = X[[pt[int(p)] for p in o[sel, 1]]]
-                T[k] = motion_only(K, b, T_guess, Xk, o[sel, 2:5], sigma_px, huber)
+                T[k] = motion_only(K, b, T_guess, Xk, o[sel, 2:5], sigma_px, huber,
+                                   mult=o[sel, 5] if o.shape[1] > 5 else None)
             else:
                 T[k] = T_guess
     info.update(seconds=round(time.time() - t0, 1), n_obs=len(obs_ba), n_points=ba.P)

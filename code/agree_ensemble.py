@@ -9,7 +9,7 @@ Otherwise positions = mean of ours and the external method; orientations = chord
 external method (both via ensemble.py).
 
 Usage:
-    python agree_ensemble.py orbslam3_st hybrid_v8 --thresh 2.0 --pos-base ens_pos_v2fb_bias
+    python agree_ensemble.py orbslam3_st3 hybrid_v10 --thresh 2.0 --pos-base ens_pos_v2fb_bias
 Writes out/<name>_pos, out/<name>_ori and out/<name> for all 20 recordings, and prints the decisions and the training
 score per recording.
 """
