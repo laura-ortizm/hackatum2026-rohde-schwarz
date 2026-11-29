@@ -1,0 +1,9 @@
+<section id="k-imu">
+<svg class="bg" viewBox="0 0 1920 1080" width="1920" height="1080" aria-label="Background chevrons"><polygon points="1180,0 1500,0 1940,540 1500,1080 1180,1080 1620,540" fill="#00306A"/><polygon points="1520,0 1720,0 2160,540 1720,1080 1520,1080 1960,540" fill="#003870"/></svg>
+<h2 class="t">The IMU helps</h2>
+<div class="row" style="gap:96px; align-items:center">
+<img class="fig d1" src="/_blob/9c1dae9f12f6ad69cf2716172dfd7fe4" alt="Line chart: seq10 position error against the assumed gyro noise; minimum 5.9 mm at 0.01 degrees per frame versus 9.4 mm without the gyro" style="width:1000px; height:590px">
+<div class="col"><p class="big d2">5.9 mm</p><p class="m">fast seq10 · from 9.4 mm</p></div>
+</div>
+<aside>The IMU is our second witness. Putting the gyroscope inside the bundle adjustment takes the fast recording from 9.4 to 5.9 millimetres; we chose its weight with this sweep, and calm recordings do not change. The preintegrated accelerometer, with lever arm, bias and gravity, then takes the mean from 1.98 to 1.89. The camera–IMU time offset differs per recording, so we estimate it for each one from our own odometry.</aside>
+</section>

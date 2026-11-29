@@ -205,3 +205,42 @@ through blur). Passed through the current BA (`--keyframe-every 2 --sigma-gyro-d
 | Version | Pos (mm) | Ori (°) |
 |---|---|---|
 | **hybrid_v6** = positions = mean of `ba_acc_kf2` and `ba_fastb_kf2acc` (`ensemble.py`) + orientation `ens_ori_D` | **1.819** | **0.1904** |
+
+## ORB-SLAM3 stereo (Laura's Task C pipeline) as an ensemble member
+Built and run in WSL (Ubuntu 26.04, GCC 15) with `run_orbslam3.py --stereo --runs 1` on all 20 recordings
+(`out/orbslam3_st`, 100 % coverage everywhere). Build fixes needed on this toolchain: `-DCMAKE_POLICY_VERSION_MINIMUM=3.5`
+(CMake 4), `-include cstdint` for Pangolin, `bool mnFullBAIdx` → `int` (C++17), `LD_LIBRARY_PATH=<build>/prefix/lib`
+for Pangolin, and in `Settings.cc` the settings printout dereferences camera 2 for `Camera.type: "Rectified"` (null) →
+guarded by camera type. Stereo-inertial still crashes (IMU initialisation "not enough acceleration", then 0 keyframes),
+also with `IMU.fastInit: 1`, so only stereo is used.
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| orbslam3_st alone | 2.105 | 0.2003 (seq10: 7.7 mm) |
+| plain average with ours, all recordings | 1.827 (7/10 better, seq10 6.08) | 0.1855 (8/10) |
+
+Agreement gate (`code/agree_ensemble.py`, no reference used): mean distance between ORB-SLAM3 and our positions after
+rigid alignment; ≤ 3 mm → average positions 50/50 and add ORB-SLAM3 as 5th member of the orientation chordal mean;
+> 3 mm (fast recording, no IMU in ORB-SLAM3) → keep ours. Disagreement: training calm 0.81–1.96 mm, seq10 4.55 mm;
+test 0.74–1.37 mm except seq12 2.47, seq15 2.11, seq19 3.12 (seq19 = the fast test recording).
+
+| Version | Pos (mm) | Ori (°) |
+|---|---|---|
+| hybrid_v7 = gated average with orbslam3_st | **1.711** (7/10 better, 2/10 slightly worse) | **0.1853** (8/10 better) |
+
+**Decision (29 Nov, after an audit):** adopted with the stricter gate **2.0 mm** (averaging only within the disagreement range validated in training): test seq12, seq15 and seq19 keep hybrid_v6. Training result identical: **1.711 mm / 0.1853°**. ORB-SLAM3 outputs frozen (one run each; not re-run to select by score). Submission = `hybrid_v7`; v6 kept in `submissions/archive/`.
+
+## Gyro bias from our own VO inside both BAs (`--use-bias`, Esteban's overnight lab, `exp/esteban-moonshot`)
+The gyro bias that `imu_calib.estimate_td_from_traj` estimates from the VO trajectory (no reference) is subtracted in
+the gyro terms and in the preintegration. Both BAs rerun on all 20 recordings:
+
+| Positions | before | with bias | seq10 |
+|---|---|---|---|
+| BA on v2 tracks | 1.863 | 1.848 | 4.822 → 4.676 |
+| BA on fast_b tracks | 1.854 | 1.839 | 5.315 → 5.175 |
+| average (ens_pos_v2fb_bias) | 1.819 | 1.802 | 4.920 → 4.764 |
+| **hybrid_v8** = same ORB-SLAM3 gate (2.0 mm) on the bias average | 1.711 (v7) | **1.695** | calm recordings change ≤ 0.0023 mm |
+
+Orientation unchanged (0.1853°). Test biases 0.022–0.058 °/s, inside the training range. **Adopted as a documented
+exception to the 7/10 rule** (it only changes the fast recording; no reference, no tuned parameter; audited). Submission =
+`hybrid_v8`; v7 kept in `submissions/archive/`. `agree_ensemble.py` default threshold set to 2.0 mm.

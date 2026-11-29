@@ -1,0 +1,7 @@
+<section id="k-repro">
+<svg class="bg" viewBox="0 0 1920 1080" width="1920" height="1080" aria-label="Background chevrons"><polygon points="1180,0 1500,0 1940,540 1500,1080 1180,1080 1620,540" fill="#00306A"/><polygon points="1520,0 1720,0 2160,540 1720,1080 1520,1080 1960,540" fill="#003870"/></svg>
+<h2 class="t">Reproduce</h2>
+<p class="code">python code/run_ba_tracks.py out/esteban_runs/v2 ba_acc_kf2_bias --keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02 --use-bias --seqs $SEQS<br>python code/run_ba_tracks.py out/esteban_runs/fast_b ba_fastb_kf2acc_bias --keyframe-every 2 --sigma-gyro-deg 0.01 --accel --sigma-a 0.02 --use-bias --seqs $SEQS<br>python code/ensemble.py ens_pos_v2fb_bias ba_acc_kf2_bias ba_fastb_kf2acc_bias<br>python code/ensemble.py ens_ori_D esteban_v2 esteban_v5 ba_kf3_g0.01 ba_v4_g0.01<br>python code/agree_ensemble.py orbslam3_st hybrid_v8 --thresh 2.0 --pos-base ens_pos_v2fb_bias<br>python code/make_submission.py out/hybrid_v8 TumTumSahur</p>
+<p class="m push">SEQS = seq01 … seq20 · ORB-SLAM3: run_orbslam3.py --stereo · details in README.md</p>
+<aside>The final assembly: two bundle adjustments, the position average, the orientation ensemble of four runs, the ORB-SLAM3 agreement gate at 2 millimetres, and the submission builder. ORB-SLAM3 stereo comes from Laura’s runner in WSL.</aside>
+</section>
