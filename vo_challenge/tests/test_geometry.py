@@ -198,6 +198,80 @@ class PersistentTrackExportTest(unittest.TestCase):
         self.assertGreaterEqual(len(keyframes), 1)
         self.assertEqual(keyframes.dtype, np.int32)
 
+    def test_reidentify_reuses_point_id_when_patch_and_disparity_agree(self):
+        left, right = self._stereo_pair(11, disparity=18.0)
+        tracks = self.vo.tracks
+        tracks.frames = 5
+        tracks.world_from_current = np.eye(4)
+        u, v = 320.0, 240.0
+        patch = tracks._extract_patch(left, u, v)
+        self.assertIsNotNone(patch)
+        depth = self.vo.focal_baseline / 18.0
+        x = (u - self.vo.K[0, 2]) * depth / self.vo.K[0, 0]
+        y = (v - self.vo.K[1, 2]) * depth / self.vo.K[1, 1]
+        tracks.bank_ids = np.array([42], dtype=np.int32)
+        tracks.bank_points = np.array([[x, y, depth]])
+        tracks.bank_patches = patch[None, :, :]
+        tracks.bank_weights = np.array([3.0])
+        tracks.bank_seen = np.array([4], dtype=np.int32)
+        right_u = tracks._reidentify(left, right, fast=False, right_u=np.empty(0))
+        self.assertEqual(tracks.ids.tolist(), [42])
+        self.assertLess(np.linalg.norm(tracks.pixels[0] - [u, v]), 1.5)
+        self.assertEqual(len(right_u), 1)
+        self.assertTrue(np.isfinite(right_u[0]))
+        self.assertAlmostEqual(u - float(right_u[0]), 18.0, delta=0.5)
+        self.assertEqual(tracks.bank_ids.tolist(), [])
+
+    def test_reidentify_rejects_a_patch_from_somewhere_else(self):
+        left, right = self._stereo_pair(11, disparity=18.0)
+        tracks = self.vo.tracks
+        tracks.frames = 5
+        tracks.world_from_current = np.eye(4)
+        patch = tracks._extract_patch(left, 80.0, 80.0)
+        self.assertIsNotNone(patch)
+        depth = self.vo.focal_baseline / 18.0
+        u, v = 320.0, 240.0
+        x = (u - self.vo.K[0, 2]) * depth / self.vo.K[0, 0]
+        y = (v - self.vo.K[1, 2]) * depth / self.vo.K[1, 1]
+        tracks.bank_ids = np.array([7], dtype=np.int32)
+        tracks.bank_points = np.array([[x, y, depth]])
+        tracks.bank_patches = patch[None, :, :]
+        tracks.bank_weights = np.array([3.0])
+        tracks.bank_seen = np.array([4], dtype=np.int32)
+        tracks._reidentify(left, right, fast=False, right_u=np.empty(0))
+        self.assertEqual(len(tracks.ids), 0)
+        self.assertEqual(tracks.bank_ids.tolist(), [7])
+
+    def test_fast_gyro_and_blur_relax_the_forward_backward_gate(self):
+        tracks = self.vo.tracks
+        calm = tracks._gates(np.eye(3), np.full((32, 32), 128, np.uint8), sharpness=100.0)
+        spin = Rotation.from_euler("y", 2.0, degrees=True).as_matrix()
+        fast = tracks._gates(spin, np.full((32, 32), 128, np.uint8), sharpness=100.0)
+        self.assertFalse(calm.fast)
+        self.assertTrue(fast.fast)
+        self.assertGreater(fast.fb, calm.fb)
+        self.assertGreater(fast.reproj, calm.reproj)
+        tracks._sharpness = [100.0] * 10
+        blur = tracks._gates(np.eye(3), np.zeros((32, 32), np.uint8), sharpness=10.0)
+        self.assertTrue(blur.fast)
+
+    def test_lost_right_match_keeps_the_point_id_until_stereo_returns(self):
+        self.vo.process(*self._stereo_pair(4))
+        self.vo.process(*self._stereo_pair(4, shift=2))
+        before = set(self.vo.tracks.ids.tolist())
+        self.assertGreater(len(before), 0)
+        left, _right = self._stereo_pair(4, shift=4)
+        self.vo.process(left, np.zeros_like(left))
+        mid = set(self.vo.tracks.ids.tolist())
+        self.assertTrue(before & mid)
+        rows = np.concatenate(self.vo.tracks._chunks)
+        gap = rows[rows[:, 0] == 2]
+        shared = gap[np.isin(gap[:, 1], list(before))]
+        self.assertGreater(len(shared), 0)
+        self.assertTrue(np.isnan(shared[:, 4]).all())
+        self.vo.process(*self._stereo_pair(4, shift=6))
+        self.assertTrue(before & set(self.vo.tracks.ids.tolist()))
+
 
 class GyroIntegratorTest(unittest.TestCase):
     def test_constant_rate_integrates_into_camera_frame(self):
