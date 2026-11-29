@@ -16,6 +16,7 @@ Mean error over seq01–10 (`python code/evaluate.py out/<method>`). Lower is be
 | esteban_v4 / v5 | Claude | front-end variants: v4 grid 7×10 + track_cell_quota 14; v5 corner/track min distance 6/7 + local_map_keyframes 3 | 2.664 / 2.643 | 0.2212 / 0.1999 |
 | ba_v4_g0.01 / ba_v5_g0.01 | Claude | BA + gyro on the variants | 2.048 / 2.348 | 0.2059 / 0.2181 |
 | **hybrid_v3** | Claude | **positions from ba_kf3_g0.01; orientation = chordal mean of esteban_v2, esteban_v5, ba_kf3_g0.01, ba_v4_g0.01 (`ensemble.py`), better than hybrid_v2 in 8/10 seqs** | **1.980** | **0.1904** |
+| **ba_fast_b** | Esteban | Task B tracks (`out/esteban_runs/fast_b`): KLT level 4, no gyro seed on the exported tracks, fast/blur gates, 2-frame coast, strict re-id. BA as below | **1.915** | 0.2124 |
 
 ## Experiments (seq01–10 unless noted)
 
@@ -75,6 +76,47 @@ preintegrated IMU. The leftover position residual measures how precisely the IMU
 - Estimated |g| per sequence 9.65–10.02 m/s² (gravity and accelerometer bias are only weakly separable over 20 s) → in A2, estimate g as a free 3-vector or fix |g| and estimate the bias.
 - Bias Jacobians checked against finite differences (max error ~1e-8). Audited twice with Astra (Codex); remaining note: lever arm uses the raw gyro (effect ~6e-5 m/s², negligible).
 
+## Task B — fast-motion front-end (Esteban) — `ba_fast_b`
+
+Same BA as the 1.980 mm run: `python code/run_ba_tracks.py out/esteban_runs/fast_b ba_fast_b --keyframe-every 3 --sigma-gyro-deg 0.01`.
+The pose estimator is unchanged. Only the exported tracks changed. Defaults live in `StereoVOConfig` (no `--set`).
+
+| seq | pos mm | ori deg | seq | pos mm | ori deg |
+|---|---:|---:|---|---:|---:|
+| seq01 | 1.522 | 0.1706 | seq06 | 1.136 | 0.1189 |
+| seq02 | 1.772 | 0.1415 | seq07 | 1.226 | 0.1036 |
+| seq03 | 0.937 | 0.2786 | seq08 | 2.420 | 0.2131 |
+| seq04 | 1.683 | 0.3411 | seq09 | 1.824 | 0.1823 |
+| seq05 | 1.066 | 0.0939 | seq10 | **5.565** | 0.4805 |
+| **mean** | **1.915** | **0.2124** | | | |
+
+Re-run of the previous front-end on this machine, same BA: seq01 1.793 mm / 0.188°, seq10 5.936 mm / 0.483° (the logged 5.90 mm). seq04 and seq08 were the high calm sequences; the previous front-end scores 2.038 and 2.445 mm there, this one 1.683 and 2.420. Orientation of the BA itself was 0.2128° before and is 0.2124° now (the 0.1904° figure is the four-run ensemble, not this BA).
+
+Track length (exported observations):
+
+| seq | median | mean | p90 | obs/frame min |
+|---|---:|---:|---:|---:|
+| seq10 before | 4.0 | 9.5 | 23 | 46 |
+| seq10 fast_b | 4.0 | 9.9 | 24 | 64 |
+| seq19 fast_b | 5.0 | 14.2 | 33 | 78 |
+
+seq19 was the fast test sequence (median 4 in the brief). All 20 sequences are in `out/esteban_runs/fast_b` and `out/ba_fast_b`.
+
+What was kept, from the seq10 / seq01 sweeps:
+
+| Variant | seq10 | seq01 | Decision |
+|---|---:|---:|---|
+| Previous tracks | 5.936 | 1.793 | baseline |
+| Loose re-id (NCC 0.90, radius 16 px, memory 60) | 9.429 | 1.541 | rejected — false ids survive Huber |
+| Reprojection gate 4 px, nothing else | 8.044 | 1.670 | rejected — the 2 px gate drops drifted tracks the BA cannot |
+| Adaptive FB + coast + right-NCC, no re-id | 5.775 | 1.795 | helps seq10, seq01 unchanged |
+| Strict re-id + pyramid 4, gyro seed on | 5.585 | 1.520 | both better |
+| **Strict re-id + pyramid 4, gyro seed off** | **5.565** | **1.522** | **shipped** |
+| Same, pyramid 3, gyro seed on | 5.612 | — | pyramid 4 is a small gain |
+
+The gyro KLT seed (`OPTFLOW_USE_INITIAL_FLOW`) is slightly worse on seq10 (5.585 vs 5.565 mm) because the camera–IMU offset is not applied in the front-end. The pose tracker still uses the gyro. Exported tracks let the pyramid search from scratch.
+
+Strict re-id: 11×11 NCC ≥ 0.96, peak gap 0.08, search 3 px (5 px when fast or blurry), disparity within 0.75 px, memory 12 frames, no geometry grace. A failed right match keeps the point id with `u_right` NaN. On a fast frame (gyro ≥ 18 °/s, or raw Laplacian below 0.65× its recent median) the forward-backward gate opens from 0.5 px to 1.25 px and a lost left track can coast for 2 frames if its patch is still nearby. The running 3D point is not updated on those frames.
 ## A2 – Accelerometer terms in the bundle adjustment — `code/bundle_adjust.py` (`--accel`)
 New unknowns: velocity per keyframe, gravity vector, accelerometer bias (prior σ = 0.3 m/s²). Residuals r_v, r_p from
 `imu_preint.preintegrate`, whitened with the preintegration covariance; analytic Jacobians checked against finite

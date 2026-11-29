@@ -215,13 +215,22 @@ def refine_two_view_stereo(
     return R, t, rho
 
 
+@dataclass(frozen=True)
+class _TrackGates:
+    fast: bool
+    fb: float
+    reproj: float
+    right_shift: float
+
+
 class PersistentTracks:
     """Frame-to-frame feature tracks with persistent ids, exported as observations for bundle adjustment.
 
     They never feed the pose estimate. Every frame, live tracks are followed from the previous frame,
     rejected when they stop agreeing with their running world point under the estimated pose, matched
     along the rectified row in the right image, and grid cells below quota are refilled with new
-    stereo corners. Observations are rows (frame, point_id, u_left, v_left, u_right), u_right NaN when
+    stereo corners. A lost landmark can come back with its old point id when its patch and stereo
+    depth agree. Observations are rows (frame, point_id, u_left, v_left, u_right), u_right NaN when
     the right match failed in that frame.
     """
 
@@ -233,15 +242,37 @@ class PersistentTracks:
         # Running world point per track and how many stereo triangulations it currently averages.
         self.points = np.empty((0, 3))
         self.weights = np.empty(0)
+        patch = 2 * vo.config.track_patch_radius + 1
+        self.patches = np.empty((0, patch, patch), dtype=np.float32)
+        self.patch_ok = np.empty(0, dtype=bool)
+        # Frames of geometry immunity after a re-id or a blur coast, and how many coasts in a row.
+        self.grace = np.empty(0, dtype=np.int16)
+        self.coast = np.empty(0, dtype=np.int16)
         self.previous_gray: np.ndarray | None = None
         self.world_from_current = np.eye(4)
         self.frames = 0
-        self.dropped = {"flow": 0, "geometry": 0}
+        self.fast_frames = 0
+        self._sharpness: list[float] = []
+        self.dropped = {"flow": 0, "geometry": 0, "reid": 0, "coast": 0}
         self._chunks: list[np.ndarray] = []
+        self.bank_ids = np.empty(0, dtype=np.int32)
+        self.bank_points = np.empty((0, 3))
+        self.bank_patches = np.empty((0, patch, patch), dtype=np.float32)
+        self.bank_weights = np.empty(0)
+        self.bank_seen = np.empty(0, dtype=np.int32)
 
     def _keep(self, selection: np.ndarray) -> None:
         self.ids, self.pixels = self.ids[selection], self.pixels[selection]
         self.points, self.weights = self.points[selection], self.weights[selection]
+        self.patches, self.patch_ok = self.patches[selection], self.patch_ok[selection]
+        self.grace, self.coast = self.grace[selection], self.coast[selection]
+
+    def _bank_keep(self, selection: np.ndarray) -> None:
+        self.bank_ids = self.bank_ids[selection]
+        self.bank_points = self.bank_points[selection]
+        self.bank_patches = self.bank_patches[selection]
+        self.bank_weights = self.bank_weights[selection]
+        self.bank_seen = self.bank_seen[selection]
 
     def _world_points(self, pixels: np.ndarray, disparities: np.ndarray) -> np.ndarray:
         K = self.vo.K
@@ -249,52 +280,337 @@ class PersistentTracks:
         camera = np.column_stack(((pixels[:, 0] - K[0, 2]) * z / K[0, 0], (pixels[:, 1] - K[1, 2]) * z / K[1, 1], z))
         return camera @ self.world_from_current[:3, :3].T + self.world_from_current[:3, 3]
 
+    def _project(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Project world points with the current pose. Returns pixels and camera-frame depth."""
+        current_from_world = invert_rigid(self.world_from_current)
+        camera = points @ current_from_world[:3, :3].T + current_from_world[:3, 3]
+        depth = camera[:, 2]
+        safe = np.where(depth > 1e-3, depth, 1.0)
+        K = self.vo.K
+        pixels = np.column_stack((
+            K[0, 0] * camera[:, 0] / safe + K[0, 2],
+            K[1, 1] * camera[:, 1] / safe + K[1, 2],
+        )).astype(np.float32)
+        return pixels, depth
+
     def _record(self, frame: int, ids: np.ndarray, pixels: np.ndarray, right_u: np.ndarray) -> None:
         if len(ids):
             self._chunks.append(np.column_stack((np.full(len(ids), frame), ids, pixels, right_u)))
 
-    def update(self, left: np.ndarray, right: np.ndarray, step: MotionStep, guide_rotation: np.ndarray) -> None:
+    def _lk_params(self, fast: bool) -> dict:
+        """Pose KLT, unless a fast frame or a track-only pyramid override needs its own dict."""
+        config = self.vo.config
+        if not (config.track_lk_window or config.track_lk_levels or (fast and config.track_fast_min_eig > 0)):
+            return self.vo.lk_params
+        params = dict(self.vo.lk_params)
+        if config.track_lk_window:
+            params["winSize"] = (config.track_lk_window, config.track_lk_window)
+        if config.track_lk_levels:
+            params["maxLevel"] = config.track_lk_levels
+        if fast and config.track_fast_min_eig > 0:
+            params["minEigThreshold"] = config.track_fast_min_eig
+        return params
+
+    def _gates(self, guide_rotation: np.ndarray, left: np.ndarray, sharpness: float | None) -> _TrackGates:
+        """Relax the left-track gates when the gyro is spinning or the raw image goes soft."""
+        config = self.vo.config
+        angle = rotation_angle_deg(guide_rotation) if guide_rotation is not None else 0.0
+        rate = angle * 30.0
+        if sharpness is None:
+            sharpness = float(cv2.Laplacian(left, cv2.CV_32F).var())
+        baseline = float(np.median(self._sharpness)) if self._sharpness else sharpness
+        self._sharpness.append(sharpness)
+        if len(self._sharpness) > 45:
+            del self._sharpness[:-45]
+        blur = (
+            config.track_blur_sharpness_ratio > 0
+            and baseline > 1.0
+            and sharpness < config.track_blur_sharpness_ratio * baseline
+        )
+        fast = rate >= config.track_fast_gyro_deg_s or blur
+        fb = config.track_max_forward_backward_error_px
+        reproj = config.track_max_reprojection_px
+        right_shift = config.track_right_max_shift_px
+        if fast:
+            fb = max(fb, config.track_fast_fb_error_px)
+            reproj = max(reproj, config.track_fast_reproj_px)
+            right_shift = max(right_shift, config.track_fast_right_shift_px)
+        return _TrackGates(fast, fb, reproj, right_shift)
+
+    def _extract_patch(self, gray: np.ndarray, x: float, y: float) -> np.ndarray | None:
+        radius = self.vo.config.track_patch_radius
+        height, width = gray.shape
+        if not (radius + 1 <= x < width - radius - 1 and radius + 1 <= y < height - radius - 1):
+            return None
+        patch = cv2.getRectSubPix(gray, (2 * radius + 1, 2 * radius + 1), (float(x), float(y)))
+        patch = np.asarray(patch, dtype=np.float32)
+        patch -= patch.mean()
+        norm = float(np.linalg.norm(patch))
+        if norm < 15.0:
+            return None
+        patch /= norm
+        return patch
+
+    def _refresh_patches(self, gray: np.ndarray, selection: np.ndarray) -> None:
+        for index in np.flatnonzero(selection):
+            patch = self._extract_patch(gray, float(self.pixels[index, 0]), float(self.pixels[index, 1]))
+            if patch is not None:
+                self.patches[index] = patch
+                self.patch_ok[index] = True
+
+    def _search_patch(
+        self, gray: np.ndarray, patch: np.ndarray, u: float, v: float, radius: int
+    ) -> tuple[float, float, float, float] | None:
+        """Best NCC of a normalized patch inside a box around (u, v). Returns peak, second, x, y."""
+        radius = int(radius)
+        half = patch.shape[0] // 2
+        height, width = gray.shape
+        x0 = int(round(u)) - radius
+        y0 = int(round(v)) - radius
+        x1 = int(round(u)) + radius
+        y1 = int(round(v)) + radius
+        if x0 - half < 0 or y0 - half < 0 or x1 + half >= width or y1 + half >= height:
+            return None
+        roi = gray[y0 - half:y1 + half + 1, x0 - half:x1 + half + 1].astype(np.float32)
+        response = cv2.matchTemplate(roi, patch, cv2.TM_CCOEFF_NORMED)
+        iy, ix = np.unravel_index(int(np.argmax(response)), response.shape)
+        peak = float(response[iy, ix])
+        if not np.isfinite(peak):
+            return None
+        suppressed = response.copy()
+        suppressed[max(0, iy - 2):iy + 3, max(0, ix - 2):ix + 3] = -1.0
+        second = float(suppressed.max()) if suppressed.size else -1.0
+        shift_x = shift_y = 0.0
+        if 0 < ix < response.shape[1] - 1:
+            before, after = float(response[iy, ix - 1]), float(response[iy, ix + 1])
+            curvature = before - 2.0 * peak + after
+            if curvature < -1e-6:
+                shift_x = float(np.clip(0.5 * (before - after) / curvature, -1.0, 1.0))
+        if 0 < iy < response.shape[0] - 1:
+            before, after = float(response[iy - 1, ix]), float(response[iy + 1, ix])
+            curvature = before - 2.0 * peak + after
+            if curvature < -1e-6:
+                shift_y = float(np.clip(0.5 * (before - after) / curvature, -1.0, 1.0))
+        return peak, second, x0 + ix + shift_x, y0 + iy + shift_y
+
+    def _bank(self, indices: np.ndarray) -> None:
+        """Remember established landmarks so a later detection can keep their point id."""
+        config = self.vo.config
+        if not config.track_reid or len(indices) == 0:
+            return
+        keep = [int(index) for index in indices if self.weights[index] >= config.track_reid_min_weight and self.patch_ok[index]]
+        if not keep:
+            return
+        keep_arr = np.asarray(keep, dtype=int)
+        if len(self.bank_ids):
+            self._bank_keep(~np.isin(self.bank_ids, self.ids[keep_arr]))
+        count = len(keep_arr)
+        self.bank_ids = np.concatenate((self.bank_ids, self.ids[keep_arr]))
+        self.bank_points = np.concatenate((self.bank_points, self.points[keep_arr]))
+        self.bank_patches = np.concatenate((self.bank_patches, self.patches[keep_arr]))
+        self.bank_weights = np.concatenate((self.bank_weights, self.weights[keep_arr]))
+        self.bank_seen = np.concatenate((self.bank_seen, np.full(count, self.frames, dtype=np.int32)))
+
+    def _expire_bank(self) -> None:
+        config = self.vo.config
+        if len(self.bank_ids) == 0:
+            return
+        fresh = (self.frames - self.bank_seen) <= config.track_reid_memory_frames
+        if len(self.ids):
+            fresh &= ~np.isin(self.bank_ids, self.ids)
+        self._bank_keep(fresh)
+        extra = len(self.bank_ids) - config.track_reid_max_landmarks
+        if extra > 0:
+            oldest = np.argsort(self.bank_seen, kind="stable")[:extra]
+            mask = np.ones(len(self.bank_ids), dtype=bool)
+            mask[oldest] = False
+            self._bank_keep(mask)
+
+    def _coast(self, gray: np.ndarray, centers: np.ndarray, failed: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Keep a fast-motion track that KLT dropped when its patch is still next to the prediction."""
+        config = self.vo.config
+        ok = np.zeros(len(failed), dtype=bool)
+        radius = max(1, int(round(config.track_coast_radius_px)))
+        limit = config.track_coast_radius_px ** 2
+        for index in np.flatnonzero(failed):
+            if self.coast[index] >= config.track_coast_frames or not self.patch_ok[index]:
+                continue
+            found = self._search_patch(
+                gray, self.patches[index], float(centers[index, 0]), float(centers[index, 1]), radius
+            )
+            if found is None:
+                continue
+            peak, _second, px, py = found
+            if peak < config.track_coast_min_ncc:
+                continue
+            if (px - centers[index, 0]) ** 2 + (py - centers[index, 1]) ** 2 > limit:
+                continue
+            ok[index] = True
+            centers[index, 0] = px
+            centers[index, 1] = py
+        return ok, centers
+
+    def _reidentify(self, left: np.ndarray, right: np.ndarray, fast: bool, right_u: np.ndarray) -> np.ndarray:
+        """Project lost landmarks and reuse the old point id when the patch and the disparity agree."""
+        config = self.vo.config
+        if not config.track_reid or len(self.bank_ids) == 0:
+            return right_u
+        self._expire_bank()
+        if len(self.bank_ids) == 0:
+            return right_u
+        projected, depth = self._project(self.bank_points)
+        radius = config.track_reid_fast_radius_px if fast else config.track_reid_radius_px
+        margin = config.track_patch_radius + radius + 2
+        height, width = left.shape
+        inside = (
+            (depth > 1e-3)
+            & (projected[:, 0] >= margin) & (projected[:, 0] < width - margin)
+            & (projected[:, 1] >= margin) & (projected[:, 1] < height - margin)
+        )
+        live = set(int(point_id) for point_id in self.ids)
+        hits = []
+        search = max(1, int(round(radius)))
+        for index in np.flatnonzero(inside):
+            point_id = int(self.bank_ids[index])
+            if point_id in live:
+                continue
+            found = self._search_patch(
+                left, self.bank_patches[index], float(projected[index, 0]), float(projected[index, 1]), search
+            )
+            if found is None:
+                continue
+            peak, second, px, py = found
+            if peak < config.track_reid_min_ncc or peak - second < config.track_reid_peak_gap:
+                continue
+            if (px - projected[index, 0]) ** 2 + (py - projected[index, 1]) ** 2 > radius ** 2:
+                continue
+            hits.append((peak, int(index), px, py, float(depth[index])))
+        if not hits:
+            return right_u
+        hits.sort(key=lambda item: -item[0])
+        separation = config.track_reid_separation_px
+        chosen = []
+        taken: list[tuple[float, float]] = []
+        for peak, index, px, py, point_depth in hits:
+            if len(self.pixels) and np.min(np.linalg.norm(self.pixels - np.array([px, py]), axis=1)) < separation:
+                continue
+            if any((px - ox) ** 2 + (py - oy) ** 2 < separation ** 2 for ox, oy in taken):
+                continue
+            taken.append((px, py))
+            chosen.append((index, px, py, point_depth))
+        if not chosen:
+            return right_u
+        pixels = np.array([[px, py] for _index, px, py, _depth in chosen], dtype=np.float32)
+        disparities = self.vo.focal_baseline / np.array([point_depth for *_rest, point_depth in chosen])
+        min_ncc = config.track_min_right_ncc if config.track_min_right_ncc > 0 else None
+        refined = self.vo._refine_right(
+            left, right, pixels, disparities, config.track_reid_max_disp_px, min_ncc=min_ncc
+        )
+        measured = pixels[:, 0] - refined
+        stereo_ok = (
+            np.isfinite(refined)
+            & (measured >= self.vo.min_disparity)
+            & (measured <= self.vo.max_disparity)
+        )
+        if not stereo_ok.any():
+            return right_u
+        picked = [item for item, ok in zip(chosen, stereo_ok) if ok]
+        indices = np.array([item[0] for item in picked], dtype=int)
+        new_pixels = np.array([[item[1], item[2]] for item in picked], dtype=np.float32)
+        new_right = refined[stereo_ok]
+        self.ids = np.concatenate((self.ids, self.bank_ids[indices]))
+        self.pixels = np.concatenate((self.pixels, new_pixels))
+        self.points = np.concatenate((self.points, self.bank_points[indices]))
+        self.weights = np.concatenate((self.weights, self.bank_weights[indices]))
+        self.patches = np.concatenate((self.patches, self.bank_patches[indices]))
+        self.patch_ok = np.concatenate((self.patch_ok, np.ones(len(indices), dtype=bool)))
+        self.grace = np.concatenate((
+            self.grace, np.full(len(indices), config.track_reid_grace_frames, dtype=np.int16)
+        ))
+        self.coast = np.concatenate((self.coast, np.zeros(len(indices), dtype=np.int16)))
+        self.dropped["reid"] += int(len(indices))
+        drop = np.ones(len(self.bank_ids), dtype=bool)
+        drop[indices] = False
+        self._bank_keep(drop)
+        if len(right_u) == 0:
+            return new_right
+        return np.concatenate((right_u, new_right))
+
+    def update(
+        self,
+        left: np.ndarray,
+        right: np.ndarray,
+        step: MotionStep,
+        guide_rotation: np.ndarray,
+        sharpness: float | None = None,
+    ) -> None:
         vo, config = self.vo, self.vo.config
         frame = self.frames
         self.frames += 1
         self.world_from_current = self.world_from_current @ step.relative_transform
+        gates = self._gates(guide_rotation, left, sharpness)
+        if gates.fast:
+            self.fast_frames += 1
         right_u = np.empty(0)
         if self.previous_gray is not None and len(self.ids):
-            guess = vo._predict(self.pixels, guide_rotation)
+            guess = vo._predict(self.pixels, guide_rotation) if config.track_use_gyro_init else None
             valid, target = vo._track(
-                self.previous_gray, left, self.pixels, guess, config.track_max_forward_backward_error_px
+                self.previous_gray, left, self.pixels, guess, gates.fb, lk_params=self._lk_params(gates.fast)
             )
+            coasted = np.zeros(len(self.ids), dtype=bool)
+            if gates.fast and config.track_coast_frames > 0 and (~valid).any():
+                centers = guess if guess is not None else self._project(self.points)[0]
+                coasted, coast_pixels = self._coast(left, np.array(centers, dtype=np.float32, copy=True), ~valid)
+                if coasted.any():
+                    target = np.array(target, copy=True)
+                    target[coasted] = coast_pixels[coasted]
+                    valid = valid | coasted
+                    self.grace[coasted] = np.maximum(
+                        self.grace[coasted], np.int16(config.track_coast_grace_frames)
+                    )
+            self.dropped["coast"] += int(coasted.sum())
+            survived = valid & ~coasted
+            self.coast[coasted] += 1
+            self.coast[survived] = 0
             self.dropped["flow"] += int((~valid).sum())
+            self._bank(np.flatnonzero(~valid))
             self._keep(valid)
-            self.pixels = target[valid]
+            self.pixels = np.ascontiguousarray(target[valid], dtype=np.float32)
 
-            current_from_world = invert_rigid(self.world_from_current)
-            camera = self.points @ current_from_world[:3, :3].T + current_from_world[:3, 3]
-            consistent = camera[:, 2] > 1e-3
+            projected, depth = self._project(self.points)
+            consistent = depth > 1e-3
             if step.trust_vo:
-                z = np.where(consistent, camera[:, 2], 1.0)
-                projected = np.column_stack((
-                    vo.K[0, 0] * camera[:, 0] / z + vo.K[0, 2],
-                    vo.K[1, 1] * camera[:, 1] / z + vo.K[1, 2],
-                ))
-                consistent &= np.linalg.norm(projected - self.pixels, axis=1) <= config.track_max_reprojection_px
+                consistent &= (np.linalg.norm(projected - self.pixels, axis=1) <= gates.reproj) | (self.grace > 0)
             self.dropped["geometry"] += int((~consistent).sum())
+            self._bank(np.flatnonzero(~consistent))
             self._keep(consistent)
-            camera = camera[consistent]
+            self.grace = np.maximum(self.grace - 1, 0).astype(np.int16)
+            depth = depth[consistent]
 
             # The predicted disparity seeds the 1D search, so the max shift is also the consistency gate.
+            # A failed right match does not end the track: u_right stays NaN until the next sharp frame.
+            min_ncc = config.track_min_right_ncc if config.track_min_right_ncc > 0 else None
             right_u = vo._refine_right(
-                left, right, self.pixels, vo.focal_baseline / camera[:, 2], config.track_right_max_shift_px
+                left, right, self.pixels, vo.focal_baseline / np.maximum(depth, 1e-6), gates.right_shift,
+                min_ncc=min_ncc,
             )
             disparities = self.pixels[:, 0] - right_u
             stereo = np.isfinite(right_u)
             stereo[stereo] = (disparities[stereo] >= vo.min_disparity) & (disparities[stereo] <= vo.max_disparity)
             right_u[~stereo] = np.nan
+            # A blurry triangulation walks the landmark off the rigid point, so the point and the
+            # patch stay put. The sighting still counts, otherwise a track born into a spin can
+            # never be re-identified.
             if step.trust_vo and stereo.any():
-                fresh = self._world_points(self.pixels[stereo], disparities[stereo])
-                weights = self.weights[stereo]
-                self.points[stereo] = (self.points[stereo] * weights[:, None] + fresh) / (weights[:, None] + 1.0)
-                self.weights[stereo] = np.minimum(weights + 1.0, config.track_point_memory)
+                if not gates.fast:
+                    fresh = self._world_points(self.pixels[stereo], disparities[stereo])
+                    weights = self.weights[stereo]
+                    self.points[stereo] = (self.points[stereo] * weights[:, None] + fresh) / (weights[:, None] + 1.0)
+                    self.weights[stereo] = np.minimum(weights + 1.0, config.track_point_memory)
+                    self._refresh_patches(left, stereo)
+                else:
+                    self.weights[stereo] = np.minimum(self.weights[stereo] + 1.0, config.track_point_memory)
+        right_u = self._reidentify(left, right, gates.fast, right_u)
         self._record(frame, self.ids, self.pixels, right_u)
         self._spawn(frame, left, right)
         self.previous_gray = left
@@ -340,10 +656,21 @@ class PersistentTracks:
         ids = np.arange(self.next_id, self.next_id + len(pixels), dtype=np.int32)
         self.next_id += len(pixels)
         self._record(frame, ids, pixels, pixels[:, 0] - disparities)
+        patches = np.zeros((len(pixels), *self.patches.shape[1:]), dtype=np.float32)
+        patch_ok = np.zeros(len(pixels), dtype=bool)
+        for index, (x, y) in enumerate(pixels):
+            patch = self._extract_patch(left, float(x), float(y))
+            if patch is not None:
+                patches[index] = patch
+                patch_ok[index] = True
         self.ids = np.concatenate((self.ids, ids))
         self.pixels = np.concatenate((self.pixels, pixels.astype(np.float32)))
         self.points = np.concatenate((self.points, self._world_points(pixels, disparities)))
         self.weights = np.concatenate((self.weights, np.ones(len(pixels))))
+        self.patches = np.concatenate((self.patches, patches))
+        self.patch_ok = np.concatenate((self.patch_ok, patch_ok))
+        self.grace = np.concatenate((self.grace, np.zeros(len(pixels), dtype=np.int16)))
+        self.coast = np.concatenate((self.coast, np.zeros(len(pixels), dtype=np.int16)))
 
     def observations(self) -> np.ndarray:
         """All (frame, point_id, u_left, v_left, u_right) rows of points observed in at least two frames."""
@@ -352,6 +679,40 @@ class PersistentTracks:
         obs = np.concatenate(self._chunks)
         ids = obs[:, 1].astype(np.int64)
         return obs[np.bincount(ids)[ids] >= 2]
+
+    def stats(self) -> dict:
+        """Track-length summary of the observations exported to the bundle adjustment."""
+        summary = {
+            "tracks": 0,
+            "length_median": 0.0,
+            "length_mean": 0.0,
+            "length_p90": 0.0,
+            "obs_per_frame_min": 0,
+            "obs": 0,
+            "dropped_flow": int(self.dropped["flow"]),
+            "dropped_geometry": int(self.dropped["geometry"]),
+            "reid": int(self.dropped["reid"]),
+            "coast": int(self.dropped["coast"]),
+            "fast_frames": int(self.fast_frames),
+            "bank": int(len(self.bank_ids)),
+        }
+        if not self._chunks:
+            return summary
+        obs = self.observations()
+        if len(obs) == 0:
+            return summary
+        lengths = np.bincount(obs[:, 1].astype(np.int64))
+        lengths = lengths[lengths > 0]
+        counts = np.bincount(obs[:, 0].astype(int), minlength=self.frames)
+        summary.update(
+            tracks=int(len(lengths)),
+            length_median=float(np.median(lengths)),
+            length_mean=float(lengths.mean()),
+            length_p90=float(np.percentile(lengths, 90)),
+            obs_per_frame_min=int(counts.min()) if self.frames else 0,
+            obs=int(len(obs)),
+        )
+        return summary
 
 
 class StereoVO:
@@ -470,6 +831,7 @@ class StereoVO:
         pixels: np.ndarray,
         disparities: np.ndarray,
         max_shift_px: float,
+        min_ncc: float | None = None,
     ) -> np.ndarray:
         """Refine right-image columns by 1D Lucas–Kanade along the rectified row; NaN marks rejections.
 
@@ -523,6 +885,11 @@ class StereoVO:
             & (np.abs(column - start) <= max_shift_px)
             & (template_norm > 1e-3)
         )
+        if min_ncc is not None:
+            agreement = np.sum(patch * template, axis=1) / (
+                np.maximum(np.linalg.norm(patch, axis=1), 1e-6) * np.maximum(template_norm, 1e-6)
+            )
+            ok &= agreement >= min_ncc
         columns = np.full(len(column), np.nan)
         columns[ok] = column[ok]
         result[inside] = columns
@@ -598,6 +965,7 @@ class StereoVO:
         source: np.ndarray,
         guess: np.ndarray | None = None,
         max_forward_backward_error_px: float | None = None,
+        lk_params: dict | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Track source pixels into gray; return a validity mask and the tracked pixels."""
         if max_forward_backward_error_px is None:
@@ -606,12 +974,13 @@ class StereoVO:
         if len(source) == 0:
             return empty, source
         source = np.ascontiguousarray(source, dtype=np.float32)
+        params = self.lk_params if lk_params is None else lk_params
         if guess is None:
-            target, status, _ = cv2.calcOpticalFlowPyrLK(source_gray, gray, source, None, **self.lk_params)
+            target, status, _ = cv2.calcOpticalFlowPyrLK(source_gray, gray, source, None, **params)
         else:
             target, status, _ = cv2.calcOpticalFlowPyrLK(
                 source_gray, gray, source, np.ascontiguousarray(guess, dtype=np.float32).copy(),
-                None, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **self.lk_params,
+                None, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **params,
             )
         if target is None or status is None:
             return empty, source
@@ -627,7 +996,7 @@ class StereoVO:
         # A reliable track should come back to the original pixel in the reverse direction.
         back, status, _ = cv2.calcOpticalFlowPyrLK(
             gray, source_gray, target[valid], source[valid].copy(), None,
-            flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **self.lk_params,
+            flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **params,
         )
         if back is None or status is None:
             return empty, target
@@ -983,7 +1352,9 @@ class StereoVO:
             step, overlay = self._estimate_step(left_gray, right_gray, imu_rotation, left if debug else None)
         if self.tracks is not None:
             guide = imu_rotation if imu_rotation is not None else step.relative_transform[:3, :3]
-            self.tracks.update(left_gray, right_gray, step, guide)
+            raw_left = left if left.ndim == 2 else cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
+            sharpness = float(cv2.Laplacian(raw_left, cv2.CV_32F).var())
+            self.tracks.update(left_gray, right_gray, step, guide, sharpness)
         return step, overlay
 
     def _estimate_step(
