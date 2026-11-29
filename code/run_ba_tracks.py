@@ -19,8 +19,10 @@ from imu_calib import estimate_td_from_traj, gyro_relative_rotations
 
 
 def run_one(seq, a):
-    d = dict(np.load(os.path.join(a.tracks_root, seq, "tracks.npz"), allow_pickle=False))
-    d = {k: d[k] for k in ("K", "baseline", "timestamps", "poses_init", "obs")}
+    raw = dict(np.load(os.path.join(a.tracks_root, seq, "tracks.npz"), allow_pickle=False))
+    d = {k: raw[k] for k in ("K", "baseline", "timestamps", "poses_init", "obs")}
+    if "obs_relaxed" in raw:
+        d["obs_relaxed"] = raw["obs_relaxed"]
     ts = load_timestamps(seq)
     valid = (d["poses_init"].shape == (len(ts), 4, 4) and d["timestamps"].shape == ts.shape
              and np.all(np.isfinite(d["timestamps"])) and np.all(np.isfinite(d["poses_init"]))
@@ -49,7 +51,9 @@ def run_one(seq, a):
                    b_g=bias if a.use_bias else np.zeros(3))   # same gyro bias as the gyro terms
     T, info = run_ba(d, keyframe_every=a.keyframe_every, min_track=a.min_track, sigma_px=a.sigma_px,
                      huber=a.huber, outlier_px=a.outlier_px, gyro_dR=gyro,
-                     sigma_gyro_deg=a.sigma_gyro_deg, sigma_acc=a.sigma_acc, max_iter=a.max_iter, imu=imu)
+                     sigma_gyro_deg=a.sigma_gyro_deg, sigma_acc=a.sigma_acc, max_iter=a.max_iter, imu=imu,
+                     relaxed_sigma_mult=a.relaxed_sigma_mult, opt_gyro_bias=a.opt_gyro_bias,
+                     sigma_bg_deg_s=a.sigma_bg_deg, imu_nonkf=a.imu_nonkf, loss=a.loss)
     info.update(info_extra)
     out = os.path.join(OUT_DIR, a.method)
     write_trajectory(os.path.join(out, f"{seq}.txt"), ts, T[:, :3, 3], Rot.from_matrix(T[:, :3, :3]).as_quat())
@@ -70,6 +74,15 @@ def main():
     ap.add_argument("--outlier-px", type=float, default=None)
     ap.add_argument("--sigma-gyro-deg", type=float, default=None, help="per-frame gyro std; enables gyro terms")
     ap.add_argument("--use-bias", action="store_true")
+    ap.add_argument("--relaxed-sigma-mult", type=float, default=1.0,
+                    help="multiply sigma_px where obs_relaxed==1 (1 keeps every observation at sigma_px)")
+    ap.add_argument("--opt-gyro-bias", action="store_true",
+                    help="optimise a 3-vector gyro-bias correction inside the BA, with a soft prior")
+    ap.add_argument("--sigma-bg-deg", type=float, default=0.1,
+                    help="prior std (deg/s) of the gyro-bias correction around the value used to preintegrate")
+    ap.add_argument("--imu-nonkf", action="store_true",
+                    help="refine non-keyframes with vision plus gyro and accelerometer, anchored to the solved keyframes")
+    ap.add_argument("--loss", choices=("huber", "cauchy", "student"), default="huber")
     ap.add_argument("--td-ms", type=float, default=None, help="override the estimated time offset (tests only)")
     ap.add_argument("--sigma-acc", type=float, default=None, help="m/s^2; enables motion prior")
     ap.add_argument("--accel", action="store_true", help="add accelerometer preintegration terms (A2)")
@@ -84,7 +97,9 @@ def main():
     os.makedirs(os.path.join(OUT_DIR, a.method), exist_ok=True)
     with ProcessPoolExecutor(a.workers) as ex:
         for seq, info in ex.map(run_one, a.seqs, [a] * len(a.seqs)):
-            print(seq, {k: info[k] for k in info if k in ("reproj_median_px", "seconds", "n_obs", "td_ms", "iters", "removed_obs", "final_cost", "gyro_cost", "g_norm", "b_a_est")}, flush=True)
+            print(seq, {k: info[k] for k in info if k in (
+                "reproj_median_px", "seconds", "n_obs", "td_ms", "iters", "removed_obs", "final_cost",
+                "gyro_cost", "g_norm", "b_a_est", "b_g_corr_deg_s", "relaxed_obs", "imu_nonkf_frames")}, flush=True)
 
 
 if __name__ == "__main__":
