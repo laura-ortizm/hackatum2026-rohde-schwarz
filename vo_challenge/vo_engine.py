@@ -230,8 +230,9 @@ class PersistentTracks:
     rejected when they stop agreeing with their running world point under the estimated pose, matched
     along the rectified row in the right image, and grid cells below quota are refilled with new
     stereo corners. A lost landmark can come back with its old point id when its patch and stereo
-    depth agree. Observations are rows (frame, point_id, u_left, v_left, u_right), u_right NaN when
-    the right match failed in that frame.
+    depth agree.     Observations are rows (frame, point_id, u_left, v_left, u_right), u_right NaN when
+    the right match failed in that frame. ``exported`` also returns ``obs_relaxed``, a
+    uint8 flag per row (1 when the sighting exists only because a fast-mode gate was relaxed).
     """
 
     def __init__(self, vo: "StereoVO"):
@@ -255,6 +256,8 @@ class PersistentTracks:
         self._sharpness: list[float] = []
         self.dropped = {"flow": 0, "geometry": 0, "reid": 0, "coast": 0}
         self._chunks: list[np.ndarray] = []
+        # One uint8 flag per row of _chunks: 1 when that sighting exists only because a fast-mode gate was relaxed.
+        self._relaxed_chunks: list[np.ndarray] = []
         self.bank_ids = np.empty(0, dtype=np.int32)
         self.bank_points = np.empty((0, 3))
         self.bank_patches = np.empty((0, patch, patch), dtype=np.float32)
@@ -293,9 +296,24 @@ class PersistentTracks:
         )).astype(np.float32)
         return pixels, depth
 
-    def _record(self, frame: int, ids: np.ndarray, pixels: np.ndarray, right_u: np.ndarray) -> None:
-        if len(ids):
-            self._chunks.append(np.column_stack((np.full(len(ids), frame), ids, pixels, right_u)))
+    def _record(
+        self,
+        frame: int,
+        ids: np.ndarray,
+        pixels: np.ndarray,
+        right_u: np.ndarray,
+        relaxed: np.ndarray | None = None,
+    ) -> None:
+        if len(ids) == 0:
+            return
+        self._chunks.append(np.column_stack((np.full(len(ids), frame), ids, pixels, right_u)))
+        if relaxed is None:
+            flags = np.zeros(len(ids), dtype=np.uint8)
+        else:
+            flags = np.ascontiguousarray(relaxed, dtype=np.uint8)
+            if flags.shape != (len(ids),):
+                raise ValueError(f"obs_relaxed length {flags.shape[0]} does not match {len(ids)} observations")
+        self._relaxed_chunks.append(flags)
 
     def _lk_params(self, fast: bool) -> dict:
         """Pose KLT, unless a fast frame or a track-only pyramid override needs its own dict."""
@@ -552,9 +570,10 @@ class PersistentTracks:
         if gates.fast:
             self.fast_frames += 1
         right_u = np.empty(0)
+        relaxed_live = np.zeros(len(self.ids), dtype=np.uint8)
         if self.previous_gray is not None and len(self.ids):
             guess = vo._predict(self.pixels, guide_rotation) if config.track_use_gyro_init else None
-            valid, target = vo._track(
+            valid, target, fb_err = vo._track(
                 self.previous_gray, left, self.pixels, guess, gates.fb, lk_params=self._lk_params(gates.fast)
             )
             coasted = np.zeros(len(self.ids), dtype=bool)
@@ -573,17 +592,32 @@ class PersistentTracks:
             self.coast[coasted] += 1
             self.coast[survived] = 0
             self.dropped["flow"] += int((~valid).sum())
+            # Fast-mode only: FB above the calm gate (still inside the fast gate), or a coasted left track.
+            # The mask of kept tracks is unchanged; this only labels rows for the back-end.
+            tracked = valid & ~coasted
+            fb_relaxed = np.zeros(len(self.ids), dtype=bool)
+            if tracked.any():
+                err = fb_err[tracked]
+                fb_relaxed[tracked] = (err > config.track_max_forward_backward_error_px) & (
+                    err <= config.track_fast_fb_error_px
+                )
+            relaxed_live[coasted | fb_relaxed] = np.uint8(1)
             self._bank(np.flatnonzero(~valid))
             self._keep(valid)
+            relaxed_live = relaxed_live[valid]
             self.pixels = np.ascontiguousarray(target[valid], dtype=np.float32)
 
             projected, depth = self._project(self.points)
+            reproj_err = np.linalg.norm(projected - self.pixels, axis=1)
             consistent = depth > 1e-3
             if step.trust_vo:
-                consistent &= (np.linalg.norm(projected - self.pixels, axis=1) <= gates.reproj) | (self.grace > 0)
+                consistent &= (reproj_err <= gates.reproj) | (self.grace > 0)
+                # Above the calm reprojection gate: kept by the wider fast gate or by coast grace.
+                relaxed_live[(reproj_err > config.track_max_reprojection_px) & consistent] = np.uint8(1)
             self.dropped["geometry"] += int((~consistent).sum())
             self._bank(np.flatnonzero(~consistent))
             self._keep(consistent)
+            relaxed_live = relaxed_live[consistent]
             self.grace = np.maximum(self.grace - 1, 0).astype(np.int16)
             depth = depth[consistent]
 
@@ -611,7 +645,11 @@ class PersistentTracks:
                 else:
                     self.weights[stereo] = np.minimum(self.weights[stereo] + 1.0, config.track_point_memory)
         right_u = self._reidentify(left, right, gates.fast, right_u)
-        self._record(frame, self.ids, self.pixels, right_u)
+        extra = len(self.ids) - len(relaxed_live)
+        if extra > 0:
+            # Re-identified landmarks are not a fast-mode gate relaxation.
+            relaxed_live = np.concatenate((relaxed_live, np.zeros(extra, dtype=np.uint8)))
+        self._record(frame, self.ids, self.pixels, right_u, relaxed_live)
         self._spawn(frame, left, right)
         self.previous_gray = left
 
@@ -672,13 +710,29 @@ class PersistentTracks:
         self.grace = np.concatenate((self.grace, np.zeros(len(pixels), dtype=np.int16)))
         self.coast = np.concatenate((self.coast, np.zeros(len(pixels), dtype=np.int16)))
 
+    def exported(self) -> tuple[np.ndarray, np.ndarray]:
+        """Observations of points seen at least twice, plus the aligned ``obs_relaxed`` flags.
+
+        Observations are ``(frame, point_id, u_left, v_left, u_right)``. ``obs_relaxed`` is
+        ``uint8`` and the same length: 1 when that sighting exists only because a fast-mode
+        relaxation kept it, 0 otherwise. See ``save_tracks`` for the three conditions.
+        """
+        if not self._chunks:
+            return np.empty((0, 5)), np.empty((0,), dtype=np.uint8)
+        obs = np.concatenate(self._chunks)
+        if len(self._relaxed_chunks) != len(self._chunks):
+            raise RuntimeError("obs_relaxed chunks are out of sync with observations")
+        flags = np.concatenate(self._relaxed_chunks)
+        if len(flags) != len(obs):
+            raise RuntimeError("obs_relaxed is not aligned with observations")
+        ids = obs[:, 1].astype(np.int64)
+        keep = np.bincount(ids)[ids] >= 2
+        return obs[keep], np.ascontiguousarray(flags[keep], dtype=np.uint8)
+
     def observations(self) -> np.ndarray:
         """All (frame, point_id, u_left, v_left, u_right) rows of points observed in at least two frames."""
-        if not self._chunks:
-            return np.empty((0, 5))
-        obs = np.concatenate(self._chunks)
-        ids = obs[:, 1].astype(np.int64)
-        return obs[np.bincount(ids)[ids] >= 2]
+        obs, _relaxed = self.exported()
+        return obs
 
     def stats(self) -> dict:
         """Track-length summary of the observations exported to the bundle adjustment."""
@@ -966,13 +1020,19 @@ class StereoVO:
         guess: np.ndarray | None = None,
         max_forward_backward_error_px: float | None = None,
         lk_params: dict | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Track source pixels into gray; return a validity mask and the tracked pixels."""
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Track source pixels into gray.
+
+        Returns the validity mask, the tracked pixels, and the forward-backward error
+        in pixels (NaN where the reverse flow was not computed). The mask is unchanged
+        by reporting that error.
+        """
         if max_forward_backward_error_px is None:
             max_forward_backward_error_px = self.config.max_forward_backward_error_px
         empty = np.zeros(len(source), dtype=bool)
+        fb_error = np.full(len(source), np.nan, dtype=np.float64)
         if len(source) == 0:
-            return empty, source
+            return empty, source, fb_error
         source = np.ascontiguousarray(source, dtype=np.float32)
         params = self.lk_params if lk_params is None else lk_params
         if guess is None:
@@ -983,7 +1043,7 @@ class StereoVO:
                 None, flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **params,
             )
         if target is None or status is None:
-            return empty, source
+            return empty, source, fb_error
         h, w = gray.shape
         valid = (
             (status.ravel() == 1)
@@ -991,7 +1051,7 @@ class StereoVO:
             & (target[:, 1] >= 0) & (target[:, 1] < h)
         )
         if not valid.any():
-            return valid, target
+            return valid, target, fb_error
 
         # A reliable track should come back to the original pixel in the reverse direction.
         back, status, _ = cv2.calcOpticalFlowPyrLK(
@@ -999,13 +1059,12 @@ class StereoVO:
             flags=cv2.OPTFLOW_USE_INITIAL_FLOW, **params,
         )
         if back is None or status is None:
-            return empty, target
-        consistent = (
-            (status.ravel() == 1)
-            & (np.linalg.norm(back - source[valid], axis=1) <= max_forward_backward_error_px)
-        )
+            return empty, target, fb_error
+        err = np.linalg.norm(back - source[valid], axis=1)
+        fb_error[valid] = err
+        consistent = (status.ravel() == 1) & (err <= max_forward_backward_error_px)
         valid[np.flatnonzero(valid)[~consistent]] = False
-        return valid, target
+        return valid, target, fb_error
 
     def estimate_motion(self, points: np.ndarray, pixels: np.ndarray, step: MotionStep) -> np.ndarray:
         """Fit metric motion and return the indices of RANSAC inliers for debugging."""
@@ -1154,7 +1213,9 @@ class StereoVO:
                 if self.config.use_imu_guidance and len(indices)
                 else None
             )
-            valid, target = self._track(keyframe.features.gray, left, keyframe.features.pixels[indices], guess)
+            valid, target, _fb_error = self._track(
+                keyframe.features.gray, left, keyframe.features.pixels[indices], guess
+            )
             indices = indices[valid]
             transform = keyframe.active_from_keyframe
             parts.append((
