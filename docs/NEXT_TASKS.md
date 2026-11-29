@@ -12,22 +12,47 @@ Shared context for every task below.
 
 ---
 
-## Task A — Accelerometer in the bundle adjustment (owners: Carles + Varvara)
+## Task A — Accelerometer in the bundle adjustment (A1: Carles, A2: Varvara) — ✅ DONE (hybrid_v4: 1.892 mm), see RESULTS.md
 
 **Why.** The BA already uses the gyro (rotation between frames), which gave the biggest gain on seq10 (9.4 → 5.9 mm). The accelerometer is still unused. In fast or blurred segments the camera is weak; the accelerometer constrains **velocity and position** between keyframes, exactly where we lose accuracy.
 
-**What to build** (in `code/bundle_adjust.py`, class `StereoBA`, and `run_ba`):
-1. Extra unknowns per keyframe: velocity `v_k` (3) and, optionally, one accelerometer bias `b_a` for the whole sequence (3).
-2. **Gravity**: our world frame is arbitrary (first camera), so estimate the gravity direction once (2 DoF; initialise from the mean accelerometer rotated into the world with the VO poses), magnitude 9.81 m/s².
-3. **IMU preintegration** between consecutive keyframes i → j (Forster et al. 2017; VINS-Mono "IMU pre-integration"): with accel `a` and gyro `ω` in the camera frame (use `R_ci` from calibration; the IMU–camera lever arm `t_ci` is 3.5 cm, include it for the accelerometer),
-   - ΔR_ij = Π Exp((ω − b_g) Δt), Δv_ij = Σ ΔR_ik (a_k − b_a) Δt, Δp_ij = Σ [Δv_ik Δt + ½ ΔR_ik (a_k − b_a) Δt²]
-   - residuals: r_R = Log(ΔR_ijᵀ R_iᵀ R_j), r_v = R_iᵀ(v_j − v_i − g Δt_ij) − Δv_ij, r_p = R_iᵀ(p_j − p_i − v_i Δt_ij − ½ g Δt_ij²) − Δp_ij.
-   The gyro residual r_R already exists (σ = 0.01° per frame); add r_v and r_p.
-4. Use the per-sequence time offset from `imu_calib.estimate_td_from_traj` (already done for the gyro in `run_ba_tracks.py`).
-5. Weights: accelerometer noise σ_a per sample; tune it on seq01–10 like the gyro (sweep, then check that calm sequences don't get worse).
-6. The Schur complement eliminates points; the new pose-side unknowns (v, g, b_a) go into the dense block. Jacobians can start numerically (finite differences on the IMU block only) and be made analytic later.
+The work is split in two parts that can run **in parallel**, joined by one interface (below). A1 is the IMU physics; A2 is the optimisation.
 
-**Test.** First on seq10 (`python code/run_ba_tracks.py out/esteban_runs/v2 ba_imu --keyframe-every 3 --sigma-gyro-deg 0.01 --seqs seq10`), then all of seq01–10.
+### Interface between A1 and A2
+`code/imu_preint.py` (A1) provides
+```python
+preintegrate(seq, t_img_ms, kf_idx, td_ms, b_g=np.zeros(3), b_a=np.zeros(3)) -> list of dicts, one per keyframe pair i -> j:
+    {"i": int, "j": int, "dt": float [s],
+     "dR": (3,3), "dv": (3,), "dp": (3,),        # in the camera frame of keyframe i, lever arm already handled
+     "cov": (9,9),                                 # covariance of (dtheta, dv, dp), from the noise model
+     "J_bg": {"dR": (3,3), "dv": (3,3), "dp": (3,3)},   # first-order bias Jacobians (optional, for re-linearisation)
+     "J_ba": {"dv": (3,3), "dp": (3,3)},
+     "ok": bool}                                   # False if the interval is not fully covered by IMU data
+gravity_init(seq, t_img_ms, R_world_cam) -> (3,)  # gravity vector in OUR world frame, |g| = 9.81
+```
+Until A1 is ready, A2 can test with **synthetic IMU** generated from the reference poses (see A2 step 1).
+
+### A1 — IMU preintegration and noise model (owner: Carles)
+Physics references: Solà §5.3.1 (IMU measurement model) and §4.6 (integration); Forster et al. 2017 / VINS-Mono "IMU pre-integration".
+1. **Measurement model** in the camera frame: ω_c = R_ci ω_m, and for the accelerometer include the **lever arm** (IMU is 3.5 cm from the left camera, `imu_to_left_camera`): the camera's specific force differs by ω̇ × r + ω × (ω × r). Check whether it matters (it is small but our errors are ~mm).
+2. **Preintegration** between keyframes i → j (midpoint rule, ~20 IMU samples per 3-frame span):
+   ΔR_ij = Π Exp((ω − b_g)Δt), Δv_ij = Σ ΔR_ik (a_k − b_a)Δt, Δp_ij = Σ [Δv_ik Δt + ½ ΔR_ik (a_k − b_a)Δt²].
+   Respect the per-sequence **time offset** `td` (`imu_calib.estimate_td_from_traj`) and mark intervals not fully covered by IMU data as `ok=False`.
+3. **Noise model**: covariance propagation of (δθ, δv, δp) with the gyro/accelerometer noise densities (Solà appendix E). Estimate the densities **from the data**: on seq01–10, compare the preintegrated Δv, Δp with those of the reference trajectory (finite differences of the reference positions → velocities). The spread of the residuals gives σ_a; the gyro one (σ = 0.01° per frame) is already known from the BA sweep.
+4. **Gravity**: `gravity_init` = mean of the accelerometer rotated into our world frame with the VO poses (hand motion averages out over 20 s), scaled to 9.81 m/s².
+5. **Validation (report in RESULTS.md):** on seq01–10, the preintegrated Δp over a 3-frame span vs the reference: residual RMS in mm. If it is not clearly below our camera error per span, the accelerometer will not help and we stop here.
+
+### A2 — IMU terms in the bundle adjustment (owner: Varvara)
+In `code/bundle_adjust.py` (class `StereoBA`, `run_ba`):
+1. **Synthetic IMU test first**: extend `code/synth_ba_data.py` to also write ΔR, Δv, Δp between keyframes computed from the reference poses (+ noise), so the BA can be tested before A1 finishes.
+2. **New unknowns**: velocity v_k per keyframe (3), gravity direction (2 DoF, magnitude fixed at 9.81), optionally one accelerometer bias b_a for the whole sequence (3).
+3. **Residuals** per keyframe pair (whitened with the Cholesky factor of `cov` from A1):
+   r_v = R_iᵀ(v_j − v_i − g Δt_ij) − Δv_ij,  r_p = R_iᵀ(p_j − p_i − v_i Δt_ij − ½ g Δt_ij²) − Δp_ij.
+   The rotation residual r_R already exists (gyro terms, σ = 0.01° per frame); with A1 it can switch to ΔR_ij from `preintegrate`.
+4. **Solver**: the Schur complement still eliminates the points; v_k, g and b_a join the dense pose block (it grows from 6 to 9 unknowns per keyframe, + 5). Jacobians can start numerical (finite differences on the IMU block only) and be made analytic later. Watch the gauge: with gravity in the problem, the yaw about gravity and the position stay free (fix the anchor pose as now).
+5. **Initialise** v_k from finite differences of the VO positions.
+
+**Test (both).** First seq10: `python code/run_ba_tracks.py out/esteban_runs/v2 ba_imu --keyframe-every 3 --sigma-gyro-deg 0.01 --seqs seq10`, then seq01–10.
 **Success:** seq10 clearly below 5.9 mm, mean below 1.98 mm, no calm sequence worse by more than ~0.05 mm. Then rerun on seq11–20 and rebuild hybrid (see `README.md`, "how to reproduce").
 
 ---
@@ -68,4 +93,9 @@ Also report track-length median / p90 and obs/frame min for seq10 and seq19.
 7. Score: `python code/evaluate.py out/orbslam3_si`. Then test it in the ensemble:
    `python code/ensemble.py ens_test esteban_v2 esteban_v5 ba_kf3_g0.01 ba_v4_g0.01 orbslam3_si` and evaluate.
 
-**Success:** any of (a) ORB-SLAM3 alone better than 2.0 mm or 0.19°; (b) adding it to the ensemble lowers position or orientation on seq01–10 in most sequences. All 20 sequences must be run for it to be usable in the submission.
+**Success:** any of (a) ORB-SLAM3 alone better than 1.9 mm or 0.19°; (b) adding it to the ensemble lowers position or orientation on seq01–10 in most sequences. All 20 sequences must be run for it to be usable in the submission.
+
+**Plugging the result in (ready):** once all 20 sequences are in `out/orbslam3_si/`, run
+`python code/try_external.py orbslam3_si` (evaluates it and tests it in the position and orientation ensembles,
+counting how many sequences improve) and `--build` to rebuild the submission only if it improves consistently
+(lower mean AND at least 7/10 sequences better).
